@@ -45,7 +45,11 @@ marketing features and tracking are out of scope.
   secret, prepending an `Authentication-Results` header built from SES's verdicts. Pull-based: an
   outage parks mail in SQS (14 days). IAM user `email-api` is scoped to exactly those three things.
   Env: `SES_DOMAINS`, `SES_REGION`, `SES_AWS_ACCESS_KEY_ID`/`SECRET`, `INBOUND_SQS_QUEUE_URL`.
-  Gotcha: SES account is in sandbox until production access is granted (200/day, verified recipients only).
+  Production access in us-east-1 was granted (checked 2026-11-01: 50,000/day, rate 14; us-west-1/2 stay in
+  sandbox but are unused). Gotcha: SES v2 SendEmail with a configuration set needs ses:SendEmail +
+  ses:SendRawEmail allowed on BOTH the identity ARN and the configuration-set ARN
+  (`configuration-set/email-api-byuisresearch`); a policy that names only the identity makes every send
+  spool with AccessDeniedException (seen 2026-11-01).
 
 ## Keys
 Named API keys live hashed in the inbox db (`api_keys`); `EMAIL_API_KEY` stays valid as actor `env`.
