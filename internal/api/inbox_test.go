@@ -76,6 +76,16 @@ func TestInboundAndInboxRoutes(t *testing.T) {
 	if c, o := do(t, api, "GET", "/inbox?to=other@nathanblatter.com", "secret", "", nil); c != 200 || o["count"].(float64) != 0 {
 		t.Fatalf("to= other address: %d %v", c, o)
 	}
+	// The same scope on single-message routes: a mismatch is a 404, not a leak.
+	if c, _ := do(t, api, "GET", "/inbox/"+id+"?to=other@nathanblatter.com", "secret", "", nil); c != 404 {
+		t.Fatalf("scoped read of another mailbox should 404, got %d", c)
+	}
+	if c, _ := do(t, api, "POST", "/inbox/"+id+"/read?to=other@nathanblatter.com", "secret", "", nil); c != 404 {
+		t.Fatalf("scoped mark-read of another mailbox should 404, got %d", c)
+	}
+	if c, _ := do(t, api, "GET", "/inbox/"+id+"?to=HELLO@nathanblatter.com", "secret", "", nil); c != 200 {
+		t.Fatalf("scoped read of own mailbox should 200, got %d", c)
+	}
 	c, o = do(t, api, "GET", "/inbox/"+id, "secret", "", nil)
 	if c != 200 || o["subject"] != "Hello" || !strings.Contains(o["text"].(string), "hi there") {
 		t.Fatalf("%d %v", c, o)

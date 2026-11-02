@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nathanblatter/email-api/internal/inbox"
@@ -78,10 +79,25 @@ func (s *Server) mountInbox(mux *http.ServeMux, svc *inbox.Service) {
 		unread, _ := svc.Store.Unread(r.Context())
 		writeJSON(w, http.StatusOK, map[string]any{"count": len(list), "unread": unread, "messages": list})
 	})))
-	mux.Handle("GET /inbox/{id}", s.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// ownedBy enforces the optional to= scope on single-message routes: when
+	// set, a message not delivered to that envelope recipient is a 404, so a
+	// per-address consumer can never read or touch another mailbox's mail
+	// by guessing ids. Same semantics as List's To filter.
+	ownedBy := func(w http.ResponseWriter, r *http.Request) (*inbox.Message, bool) {
 		m, err := svc.Store.Get(r.Context(), r.PathValue("id"))
 		if err != nil {
 			s.inboxErr(w, err)
+			return nil, false
+		}
+		if to := strings.TrimSpace(r.URL.Query().Get("to")); to != "" && !strings.EqualFold(to, m.EnvTo) {
+			s.inboxErr(w, inbox.ErrNotFound)
+			return nil, false
+		}
+		return m, true
+	}
+	mux.Handle("GET /inbox/{id}", s.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m, ok := ownedBy(w, r)
+		if !ok {
 			return
 		}
 		writeJSON(w, http.StatusOK, m)
@@ -100,6 +116,11 @@ func (s *Server) mountInbox(mux *http.ServeMux, svc *inbox.Service) {
 		_, _ = io.Copy(w, body)
 	})))
 	mux.Handle("POST /inbox/{id}/read", s.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("to") != "" {
+			if _, ok := ownedBy(w, r); !ok {
+				return
+			}
+		}
 		if err := svc.Store.MarkRead(r.Context(), r.PathValue("id"), r.URL.Query().Get("read") != "false"); err != nil {
 			s.inboxErr(w, err)
 			return
