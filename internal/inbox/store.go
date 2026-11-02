@@ -84,6 +84,10 @@ type ListOptions struct {
 	Suspicious *bool  // nil = all; false = hide suspicious (default in handlers)
 	Query      string // substring match on from/subject/text
 	Before     time.Time
+	// To restricts the list to mail delivered to exactly this envelope
+	// recipient (case-insensitive). A per-address mailbox on a catch-all
+	// domain is just this filter.
+	To string
 }
 
 // Store is the inbox persistence contract; Postgres+MinIO in prod, memory in tests.
@@ -310,6 +314,9 @@ func (s *PG) List(ctx context.Context, o ListOptions) ([]Summary, error) {
 	}
 	if o.Query != "" {
 		add("(m.from_addr ILIKE $%[1]d OR m.from_name ILIKE $%[1]d OR m.subject ILIKE $%[1]d OR m.text_body ILIKE $%[1]d)", "%"+o.Query+"%")
+	}
+	if o.To != "" {
+		add("lower(m.envelope_to) = $%d", strings.ToLower(strings.TrimSpace(o.To)))
 	}
 	if !o.Before.IsZero() {
 		add("m.received_at < $%d", o.Before)

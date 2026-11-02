@@ -69,6 +69,13 @@ func TestInboundAndInboxRoutes(t *testing.T) {
 	if c, _ := do(t, api, "GET", "/inbox", "", "", nil); c != 401 {
 		t.Fatalf("inbox needs key: %d", c)
 	}
+	// Per-address mailbox: an exact, case-insensitive envelope-recipient filter.
+	if c, o := do(t, api, "GET", "/inbox?to=HELLO@nathanblatter.com", "secret", "", nil); c != 200 || o["count"].(float64) != 1 {
+		t.Fatalf("to= exact match: %d %v", c, o)
+	}
+	if c, o := do(t, api, "GET", "/inbox?to=other@nathanblatter.com", "secret", "", nil); c != 200 || o["count"].(float64) != 0 {
+		t.Fatalf("to= other address: %d %v", c, o)
+	}
 	c, o = do(t, api, "GET", "/inbox/"+id, "secret", "", nil)
 	if c != 200 || o["subject"] != "Hello" || !strings.Contains(o["text"].(string), "hi there") {
 		t.Fatalf("%d %v", c, o)

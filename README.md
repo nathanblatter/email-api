@@ -119,7 +119,7 @@ neither SPF nor DKIM is kept but flagged `suspicious` and hidden from default li
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET    | `/inbox?limit=&unread=true&q=&suspicious=true\|all&before=` | newest first; `unread` count included |
+| GET    | `/inbox?limit=&unread=true&q=&to=&suspicious=true\|all&before=` | newest first; `unread` count included; `to=` keeps only mail delivered to exactly that address (a per-address mailbox on the catch-all domains) |
 | GET    | `/inbox/{id}` | full message: bodies, headers, threading ids, attachments |
 | GET    | `/inbox/{id}/attachments/{aid}` | attachment bytes |
 | POST   | `/inbox/{id}/read?read=false` | mark read / unread |

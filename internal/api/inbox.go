@@ -57,7 +57,7 @@ func (s *Server) mountInbox(mux *http.ServeMux, svc *inbox.Service) {
 	}
 	mux.Handle("GET /inbox", s.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		o := inbox.ListOptions{Query: q.Get("q"), Unread: q.Get("unread") == "true"}
+		o := inbox.ListOptions{Query: q.Get("q"), Unread: q.Get("unread") == "true", To: q.Get("to")}
 		if n, err := strconv.Atoi(q.Get("limit")); err == nil {
 			o.Limit = n
 		}

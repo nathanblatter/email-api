@@ -55,6 +55,9 @@ func (m *Memory) List(_ context.Context, o ListOptions) ([]Summary, error) {
 				continue
 			}
 		}
+		if o.To != "" && !strings.EqualFold(strings.TrimSpace(o.To), msg.EnvTo) {
+			continue
+		}
 		all = append(all, msg)
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].ReceivedAt.After(all[j].ReceivedAt) })
