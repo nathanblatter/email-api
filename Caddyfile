@@ -2,8 +2,9 @@
 # many `api` containers exist on the compose network (Docker DNS lists them
 # all). A container that is still starting refuses connections, so a failed
 # connect retries another upstream; once the old one is removed, DNS stops
-# returning it. Host header and X-Forwarded-For pass through, which the app's
-# host split and rate limiter rely on.
+# returning it. The Host header passes through unchanged, which the app's
+# host split (public connector vs. tailnet API) relies on. Nothing here or in
+# the app limits request rate.
 {
 	auto_https off
 	# Admin stays on (loopback inside the container) so deploys can `caddy
