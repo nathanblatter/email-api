@@ -107,3 +107,8 @@ workflow also deploys `worker/` with wrangler using `CLOUDFLARE_API_TOKEN` from 
   personal-site's own contact-form sends, which do NOT go through this service (yet).
 - `/health` returns 200 even when degraded (it is the container liveness probe); read `status`.
 - Spool files are safe to delete by hand; `dead/` holds gave-up messages for forensics.
+- A spool file named `*.json.claim.<unix nanos>` is being sent right now by one of the api
+  processes (claimed by rename so two retry passes cannot both send it). Leave live ones alone;
+  one older than `spool.ClaimTTL` (15 min) is from a crashed process and is requeued on the next pass.
+- `EMAIL_MAX_UPLOAD_MB` defaults to 100, not 1024: request bodies are buffered and a JSON send
+  costs about 5x the file size in memory.

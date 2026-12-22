@@ -48,6 +48,14 @@ type Service struct {
 	mu         sync.Mutex
 	lastPage   time.Time
 	suppressed int
+
+	// Spool bookkeeping trouble, for /health: the last retry pass's failed
+	// rewrites/deletes, and entries that were sent but could not be removed
+	// (held here so this process never sends them twice).
+	spoolErr string
+	stuck    map[string]*spool.Entry
+	// removeEntry is spool.Delete; a field only so tests can make it fail.
+	removeEntry func(*spool.Entry) error
 }
 
 func New(sender mail.Sender, pager fallback.Pager, sp *spool.Spool, q *quota.Counter, fs files.Store, log *slog.Logger, opt Options) *Service {
@@ -66,7 +74,7 @@ func New(sender mail.Sender, pager fallback.Pager, sp *spool.Spool, q *quota.Cou
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Service{opt: opt, files: fs, sender: sender, pager: pager, spool: sp, quota: q, log: log}
+	return &Service{opt: opt, files: fs, sender: sender, pager: pager, spool: sp, quota: q, log: log, removeEntry: sp.Delete}
 }
 
 // Result is what every send reports, for HTTP and MCP alike.
@@ -306,10 +314,33 @@ func (s *Service) RetryOnce(ctx context.Context) (delivered, remaining, dead int
 		return
 	}
 	if len(entries) == 0 {
+		s.setSpoolErr(nil)
 		return
 	}
 	now := s.opt.Now()
+	var busy, undeleted int
+	var spoolErr error
 	for _, e := range entries {
+		// Already sent, but its file would not go away: never send it again
+		// from this process, just keep trying to remove it.
+		if stuck := s.stuckEntry(e.ID); stuck != nil {
+			if err := s.removeEntry(stuck); err != nil {
+				spoolErr = errors.Join(spoolErr, fmt.Errorf("delete sent message %s: %w", e.ID, err))
+				remaining++
+				busy++
+				continue
+			}
+			s.setStuck(e.ID, nil)
+			s.log.Info("removed sent message from spool", "id", e.ID)
+			continue
+		}
+		if e.Busy() {
+			// Another worker (the other api container during a deploy, or a
+			// manual retry racing the timed pass) is sending this one.
+			remaining++
+			busy++
+			continue
+		}
 		if now.Sub(e.CreatedAt) > s.opt.SpoolMaxAge {
 			if err := s.spool.Dead(e); err == nil {
 				dead++
@@ -317,8 +348,26 @@ func (s *Service) RetryOnce(ctx context.Context) (delivered, remaining, dead int
 			}
 			continue
 		}
+		// Claim before touching the budget or the relay: whoever wins the
+		// rename is the only one that sends this entry.
+		ok, err := s.spool.Claim(e)
+		if err != nil {
+			spoolErr = errors.Join(spoolErr, fmt.Errorf("claim %s: %w", e.ID, err))
+			s.log.Error("spool claim failed; not sending", "id", e.ID, "err", err)
+			remaining++
+			continue
+		}
+		if !ok {
+			remaining++
+			busy++
+			continue
+		}
 		if e.Reason == spool.ReasonBudget {
 			if ok, _ := s.reserve(ctx, e.From, len(e.Rcpts)); !ok {
+				if err := s.spool.Release(e); err != nil {
+					spoolErr = errors.Join(spoolErr, fmt.Errorf("requeue %s: %w", e.ID, err))
+					s.log.Error("spool release failed", "id", e.ID, "err", err)
+				}
 				remaining++
 				continue
 			}
@@ -329,22 +378,72 @@ func (s *Service) RetryOnce(ctx context.Context) (delivered, remaining, dead int
 		e.LastTry = now
 		if err := s.sender.Send(ctx, e.From, e.Rcpts, e.Raw); err != nil {
 			e.LastError = err.Error()
-			_ = s.spool.Put(e)
+			if perr := s.spool.Put(e); perr != nil {
+				spoolErr = errors.Join(spoolErr, fmt.Errorf("requeue %s: %w", e.ID, perr))
+				s.log.Error("spool rewrite failed", "id", e.ID, "err", perr)
+			}
 			remaining++
 			continue
 		}
-		_ = s.spool.Delete(e)
 		delivered++
 		s.log.Info("delivered from spool", "id", e.ID, "attempts", e.Attempts)
+		if err := s.removeEntry(e); err != nil {
+			// The mail went out but its file is still there. Without this it
+			// would be sent again on every pass.
+			s.setStuck(e.ID, e)
+			spoolErr = errors.Join(spoolErr, fmt.Errorf("delete sent message %s: %w", e.ID, err))
+			s.log.Error("spool delete failed after a successful send; holding it back from further passes", "id", e.ID, "err", err)
+			undeleted++
+			remaining++
+			busy++
+		}
 	}
+	s.setSpoolErr(spoolErr)
 
+	if undeleted > 0 {
+		// One unthrottled page per pass: this is the failure that turns into
+		// duplicate mail after a restart, and it must not be folded away.
+		s.pageNow(ctx, fmt.Sprintf("📧 email-api: sent %d queued email(s) but could not remove them from the spool (%s). This process will not send them again, but a restart or deploy would: check the spool volume first.", undeleted, shortErr(spoolErr)))
+	}
 	if dead > 0 {
 		s.page(ctx, fmt.Sprintf("📧 email-api: gave up on %d queued email(s) older than %s. They are kept in the spool's dead/ folder.", dead, s.opt.SpoolMaxAge))
 	}
-	if delivered > 0 && remaining == 0 {
+	// Entries another worker holds do not count against "relay back": that
+	// worker reports its own.
+	if delivered > 0 && remaining == busy {
 		s.pageNow(ctx, fmt.Sprintf("📧 email-api: mail relay back. %d queued email(s) delivered.", delivered))
 	}
 	return
+}
+
+func (s *Service) setSpoolErr(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.spoolErr = ""
+	if err != nil {
+		s.spoolErr = err.Error()
+	}
+}
+
+func (s *Service) stuckEntry(id string) *spool.Entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stuck[id]
+}
+
+// setStuck records (or, with nil, clears) an entry that was sent but whose
+// spool file could not be removed.
+func (s *Service) setStuck(id string, e *spool.Entry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e == nil {
+		delete(s.stuck, id)
+		return
+	}
+	if s.stuck == nil {
+		s.stuck = map[string]*spool.Entry{}
+	}
+	s.stuck[id] = e
 }
 
 // pageNow bypasses the throttle for recovery notices (they are rare and the
@@ -396,6 +495,9 @@ type Health struct {
 	SentToday   int    `json:"sent_today"`
 	DailyBudget int    `json:"daily_budget"`
 	RelayError  string `json:"relay_error,omitempty"`
+	// SpoolError is set when the last retry pass could not rewrite or delete
+	// a spool file (the queue's bookkeeping is off; see the logs).
+	SpoolError string `json:"spool_error,omitempty"`
 }
 
 func (s *Service) Health(ctx context.Context) Health {
@@ -416,6 +518,12 @@ func (s *Service) Health(ctx context.Context) Health {
 		h.Quota, h.Status = "redis-unreachable", "degraded"
 	}
 	if h.Queued > 0 {
+		h.Status = "degraded"
+	}
+	s.mu.Lock()
+	h.SpoolError = s.spoolErr
+	s.mu.Unlock()
+	if h.SpoolError != "" {
 		h.Status = "degraded"
 	}
 	return h

@@ -68,7 +68,7 @@ its name.
   expiring link (`EMAIL_FILES_TTL`, default 30 days) appended to the text and HTML bodies and
   returned in the response as `links`. Links are served from `https://file.nathanblatter.com/f/<token>/<name>`
   by a separate public listener (`:4501`, behind a Cloudflare tunnel) that knows only that route.
-  Single files up to `EMAIL_MAX_UPLOAD_MB` (default 1024). Inline (`content_id`) images are never linked.
+  Single files up to `EMAIL_MAX_UPLOAD_MB` (default 100; uploads are held in memory, about five times the file size per request, so raise it with care). Inline (`content_id`) images are never linked.
 
 Responses:
 
@@ -152,6 +152,8 @@ sending server retries later, so nothing is lost. The Worker is deployed by CI f
 | Redis unreachable | budget counted in-process; `/health` reports `quota: redis-unreachable` |
 | iMessage API down | outage is only logged; `/health` reports `imessage: down` |
 | Message older than `EMAIL_SPOOL_MAX_AGE` | moved to `/data/spool/dead/`, phone paged |
+| Two retry passes at once (two `api` containers during a deploy, or a manual retry) | each queued file is claimed by rename (`<file>.json.claim.<time>`) before it is sent, so only one pass sends it; a claim left by a crashed process goes back in the queue after 15 min |
+| Spool file cannot be deleted or rewritten | logged as an error, `/health` reports `spool_error` and `degraded`; a message that was sent but not deleted is held back for the life of the process and the phone is paged |
 | MinIO unreachable at start | mail still sends; oversized attachments are rejected with a clear error until restart |
 | Postgres/MinIO unreachable at start (inbox configured) | process exits so the restart policy retries; meanwhile the Worker tempfails senders, who retry |
 

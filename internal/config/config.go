@@ -12,6 +12,10 @@ import (
 	"time"
 )
 
+// DefaultMaxUploadMB is the request-body cap and the largest single linked
+// file when EMAIL_MAX_UPLOAD_MB is not set.
+const DefaultMaxUploadMB = 100
+
 type Config struct {
 	Addr   string // listen address, e.g. ":4500"
 	APIKey string // X-API-Key for /send, /send/batch, /queue, /mcp
@@ -149,7 +153,11 @@ func FromEnv() (Config, error) {
 		return c, err
 	}
 	c.MaxMessageBytes = int64(mb) << 20
-	up, err := envInt("EMAIL_MAX_UPLOAD_MB", 1024)
+	// Uploads are buffered: one JSON /send holding an N MB file takes about
+	// 5N MB of memory while it is decoded (measured 2026-12-21), and the api
+	// container shares the Docker VM with everything else on the Mini. The
+	// old default of 1024 let a single request ask for about 5 GB.
+	up, err := envInt("EMAIL_MAX_UPLOAD_MB", DefaultMaxUploadMB)
 	if err != nil {
 		return c, err
 	}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -221,6 +223,204 @@ func TestHealth(t *testing.T) {
 	snd.fail = errors.New("down")
 	svc.Send(context.Background(), msg("c@x.com"))
 	if h = svc.Health(context.Background()); h.Status != "degraded" || h.Relay != "down" || h.Queued != 1 {
+		t.Fatalf("%+v", h)
+	}
+}
+
+// slowSender counts sends per message and holds each one long enough that a
+// second worker gets to the same spool entry while the first is mid-send.
+type slowSender struct {
+	mu    sync.Mutex
+	fail  error
+	sends map[string]int // keyed by recipient list
+}
+
+func (f *slowSender) Send(_ context.Context, _ string, rcpts []string, _ []byte) error {
+	f.mu.Lock()
+	fail := f.fail
+	f.mu.Unlock()
+	if fail != nil {
+		return fail
+	}
+	time.Sleep(20 * time.Millisecond)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sends[strings.Join(rcpts, ",")]++
+	return nil
+}
+func (f *slowSender) Ping(context.Context) error { return nil }
+
+// During a deploy two api containers run a retry loop over one spool volume,
+// and a manual retry can overlap the timed pass. Each worker here has its own
+// spool handle on a shared directory (no shared lock, like two processes).
+func TestSpooledMessageIsSentOnceByConcurrentWorkers(t *testing.T) {
+	dir := t.TempDir()
+	snd := &slowSender{fail: errors.New("down"), sends: map[string]int{}}
+	pg := &fakePager{}
+	ck := &clock{t: time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)}
+	worker := func() *Service {
+		sp, err := spool.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := quota.New(1000, "")
+		q.Now = ck.now
+		return New(snd, pg, sp, q, nil, slog.Default(), Options{
+			Policy:      mail.Policy{DefaultFrom: "noreply@nathanblatter.com", AllowedDomains: []string{"nathanblatter.com"}},
+			SpoolMaxAge: time.Hour, PageInterval: 10 * time.Minute, Now: ck.now,
+		})
+	}
+	a, b := worker(), worker()
+
+	const queued = 5
+	rcpts := []string{"a@x.com", "b@x.com", "c@x.com", "d@x.com", "e@x.com"}
+	for _, to := range rcpts {
+		if r, _ := a.Send(context.Background(), msg(to)); r.Status != "queued" {
+			t.Fatalf("%+v", r)
+		}
+	}
+	snd.mu.Lock()
+	snd.fail = nil // relay back
+	snd.mu.Unlock()
+
+	// Both containers' timed passes plus a manual retry on each, all at once.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	delivered := 0
+	start := make(chan struct{})
+	for _, svc := range []*Service{a, b, a, b} {
+		wg.Add(1)
+		go func(svc *Service) {
+			defer wg.Done()
+			<-start
+			d, _, _ := svc.RetryOnce(context.Background())
+			mu.Lock()
+			delivered += d
+			mu.Unlock()
+		}(svc)
+	}
+	close(start)
+	wg.Wait()
+	// Anything a pass skipped because another worker held it at the time.
+	for _, svc := range []*Service{a, b} {
+		d, _, _ := svc.RetryOnce(context.Background())
+		delivered += d
+	}
+
+	for _, to := range rcpts {
+		if n := snd.sends[to]; n != 1 {
+			t.Errorf("message to %s was sent %d times, want exactly once", to, n)
+		}
+	}
+	if delivered != queued {
+		t.Errorf("workers reported %d delivered, want %d", delivered, queued)
+	}
+	if q, _ := a.Queue(); len(q) != 0 {
+		t.Errorf("queue should be empty: %+v", q)
+	}
+}
+
+// A worker that claimed an entry and died before sending leaves it claimed.
+// It is not sent while the claim is live (the worker may still be sending)
+// and is sent once after the claim expires.
+func TestCrashBetweenClaimAndSendIsRecovered(t *testing.T) {
+	svc, snd, _, _ := setup(t, 100)
+	snd.fail = errors.New("down")
+	svc.Send(context.Background(), msg("a@x.com"))
+	snd.fail = nil
+
+	crashed, err := spool.Open(svc.spool.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	es, _ := crashed.List()
+	if ok, err := crashed.Claim(es[0]); !ok || err != nil {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	// ... the claiming process is gone.
+	if d, rem, _ := svc.RetryOnce(context.Background()); d != 0 || rem != 1 || len(snd.sent) != 0 {
+		t.Fatalf("live claim must be left alone: delivered=%d remaining=%d sent=%v", d, rem, snd.sent)
+	}
+	if h := svc.Health(context.Background()); h.Queued != 1 {
+		t.Fatalf("a claimed message is still queued: %+v", h)
+	}
+	svc.spool.SetClock(func() time.Time { return time.Now().Add(spool.ClaimTTL + time.Minute) })
+	if d, rem, _ := svc.RetryOnce(context.Background()); d != 1 || rem != 0 || len(snd.sent) != 1 {
+		t.Fatalf("after the claim expired: delivered=%d remaining=%d sent=%v", d, rem, snd.sent)
+	}
+	if d, _, _ := svc.RetryOnce(context.Background()); d != 0 || len(snd.sent) != 1 {
+		t.Fatalf("sent again: %v", snd.sent)
+	}
+}
+
+// The spool delete after a successful send used to be ignored: if it failed,
+// the message went out again on every pass and nothing said so.
+func TestFailedDeleteAfterSendIsReportedAndNotResent(t *testing.T) {
+	svc, snd, pg, _ := setup(t, 100)
+	snd.fail = errors.New("down")
+	svc.Send(context.Background(), msg("a@x.com"))
+	snd.fail = nil
+
+	realRemove := svc.removeEntry
+	svc.removeEntry = func(*spool.Entry) error { return errors.New("read-only file system") }
+	if d, _, _ := svc.RetryOnce(context.Background()); d != 1 || len(snd.sent) != 1 {
+		t.Fatalf("delivered=%d sent=%v", d, snd.sent)
+	}
+	h := svc.Health(context.Background())
+	if h.Status != "degraded" || !strings.Contains(h.SpoolError, "read-only file system") {
+		t.Fatalf("health should show the failed delete: %+v", h)
+	}
+	if !strings.Contains(strings.Join(pg.pages, "\n"), "could not remove them from the spool") {
+		t.Fatalf("no page about the failed delete: %v", pg.pages)
+	}
+	for i := 0; i < 3; i++ {
+		svc.RetryOnce(context.Background())
+	}
+	if len(snd.sent) != 1 {
+		t.Fatalf("message was sent %d times while its delete kept failing, want once", len(snd.sent))
+	}
+	if h = svc.Health(context.Background()); h.SpoolError == "" {
+		t.Fatalf("still failing, health should still say so: %+v", h)
+	}
+
+	svc.removeEntry = realRemove // disk is writable again
+	svc.RetryOnce(context.Background())
+	h = svc.Health(context.Background())
+	if len(snd.sent) != 1 || h.Queued != 0 || h.SpoolError != "" || h.Status != "ok" {
+		t.Fatalf("after the delete works: sent=%d health=%+v", len(snd.sent), h)
+	}
+}
+
+// The rewrite after a failed retry used to be ignored too.
+func TestFailedRequeueSurfacesInHealth(t *testing.T) {
+	svc, snd, _, _ := setup(t, 100)
+	snd.fail = errors.New("down")
+	svc.Send(context.Background(), msg("a@x.com"))
+
+	// A directory where the spool's temp file goes makes the rewrite fail.
+	files, _ := filepath.Glob(filepath.Join(svc.spool.Dir(), "*.json"))
+	if len(files) != 1 {
+		t.Fatalf("spool files: %v", files)
+	}
+	if err := os.Mkdir(files[0]+".tmp", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, rem, _ := svc.RetryOnce(context.Background()); rem != 1 {
+		t.Fatalf("remaining=%d", rem)
+	}
+	h := svc.Health(context.Background())
+	if h.SpoolError == "" || h.Queued != 1 {
+		t.Fatalf("health should show the failed rewrite and keep the message queued: %+v", h)
+	}
+
+	if err := os.Remove(files[0] + ".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	snd.fail = nil
+	if d, _, _ := svc.RetryOnce(context.Background()); d != 1 || len(snd.sent) != 1 {
+		t.Fatalf("delivered=%d sent=%v", d, snd.sent)
+	}
+	if h = svc.Health(context.Background()); h.SpoolError != "" || h.Status != "ok" {
 		t.Fatalf("%+v", h)
 	}
 }

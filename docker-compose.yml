@@ -42,7 +42,7 @@ services:
       IMESSAGE_API_KEY: ${IMESSAGE_API_KEY}
       IMESSAGE_FALLBACK_RECIPIENT: ${IMESSAGE_FALLBACK_RECIPIENT}
       EMAIL_MAX_MESSAGE_MB: ${EMAIL_MAX_MESSAGE_MB:-10}
-      EMAIL_MAX_UPLOAD_MB: ${EMAIL_MAX_UPLOAD_MB:-1024}
+      EMAIL_MAX_UPLOAD_MB: ${EMAIL_MAX_UPLOAD_MB:-100}
       EMAIL_SPOOL_MAX_AGE: ${EMAIL_SPOOL_MAX_AGE:-48h}
       # Large attachments → expiring download links served from MinIO (docker-services)
       # through the public listener on :4501, which the tunnel below exposes as
