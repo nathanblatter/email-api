@@ -12,6 +12,12 @@ import (
 	"time"
 )
 
+// DefaultMaxUploadMB is the request-body cap and the largest single linked
+// file when EMAIL_MAX_UPLOAD_MB is not set. Uploads are buffered, so a body
+// near this size costs several times as much memory; whether to lower it is
+// an open decision (flightdeck email-api), not something to change in passing.
+const DefaultMaxUploadMB = 1024
+
 type Config struct {
 	Addr   string // listen address, e.g. ":4500"
 	APIKey string // X-API-Key for /send, /send/batch, /queue, /mcp
@@ -149,7 +155,7 @@ func FromEnv() (Config, error) {
 		return c, err
 	}
 	c.MaxMessageBytes = int64(mb) << 20
-	up, err := envInt("EMAIL_MAX_UPLOAD_MB", 1024)
+	up, err := envInt("EMAIL_MAX_UPLOAD_MB", DefaultMaxUploadMB)
 	if err != nil {
 		return c, err
 	}

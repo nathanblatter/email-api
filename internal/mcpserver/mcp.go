@@ -98,17 +98,23 @@ func NewHandler(svc *service.Service, in *inbox.Service, version string) http.Ha
 	addTool(server, &mcpsdk.Tool{Name: "send_batch_email",
 		Description: "Send several emails in one call (each with its own recipients/subject/body). Results are per message; one bad message does not stop the others."},
 		func(ctx context.Context, in batchIn) (any, error) {
+			// results[i] always answers in.Messages[i]: a message that fails
+			// conversion keeps its slot instead of moving to the front.
+			results := make([]service.Result, len(in.Messages))
 			msgs := make([]*mail.Message, 0, len(in.Messages))
-			results := make([]service.Result, 0, len(in.Messages))
-			for _, s := range in.Messages {
+			slots := make([]int, 0, len(in.Messages))
+			for i, s := range in.Messages {
 				m, err := s.toMessage()
 				if err != nil {
-					results = append(results, service.Result{Status: "rejected", Error: err.Error()})
+					results[i] = service.Result{Status: "rejected", Error: err.Error()}
 					continue
 				}
 				msgs = append(msgs, m)
+				slots = append(slots, i)
 			}
-			results = append(results, h.svc.SendBatch(ctx, msgs)...)
+			for j, r := range h.svc.SendBatch(ctx, msgs) {
+				results[slots[j]] = r
+			}
 			return results, nil
 		})
 

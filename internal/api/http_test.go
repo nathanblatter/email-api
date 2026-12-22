@@ -164,3 +164,23 @@ func TestBatch(t *testing.T) {
 		t.Fatalf("empty batch: %d", code)
 	}
 }
+
+// Every route that takes a message body refuses one over the cap instead of
+// reading it all (newServer's cap is 1 MB, so the limit is 4/3 MB + 1 MB).
+func TestOversizedBodyIsRefused(t *testing.T) {
+	srv, snd := newServer(t)
+	big := strings.Repeat("A", 3<<20)
+	for path, body := range map[string]string{
+		"/send":       `{"to":"a@x.com","subject":"s","text":"t","attachments":[{"filename":"a.bin","content":"` + big + `"}]}`,
+		"/send/batch": `{"messages":[{"to":"a@x.com","subject":"s","text":"` + big + `"}]}`,
+		"/send/raw":   `{"from":"nathan@nathanblatter.com","recipients":["a@x.com"],"raw":"` + big + `"}`,
+	} {
+		code, out := do(t, srv, "POST", path, "secret", "application/json", strings.NewReader(body))
+		if code != 400 || !strings.Contains(out["error"].(string), "too large") {
+			t.Errorf("%s: %d %v", path, code, out)
+		}
+	}
+	if len(snd.raws) != 0 {
+		t.Fatalf("sent %d", len(snd.raws))
+	}
+}
