@@ -96,10 +96,16 @@ inbox as nathan@nathanblatter.com. Added 2026-10-25 (flightdeck email-api-22).
 the image is the gate.
 The mail gateway and device-credential tests that need Postgres (`internal/imapd/integration_test.go`,
 `internal/maildev`) are skipped unless `EMAIL_TEST_DATABASE_URL` names a Postgres server you may create
-databases on, e.g. `EMAIL_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres go test ./...`.
+databases on: a throwaway container, e.g. `docker run -d --rm --name email-api-testdb -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:55432:5432 postgres:17.12-alpine`, then
+`EMAIL_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55432/postgres go test ./...` and `docker rm -f email-api-testdb`
+(not 5432: on the Mini that is the shared Postgres).
 Each test creates its own `email_api_test_<random>` database and drops it; object storage is an
-in-memory stand-in (`internal/testenv`). The Dockerfile gate has no database, so there they skip:
-run them by hand before changing `internal/imapd` or `internal/maildev` (email-api-25).
+in-memory stand-in (`internal/testenv`). The Dockerfile gate has no database, so there they skip;
+the `test` job in `.github/workflows/deploy.yml` runs them (email-api-25): a GitHub-hosted runner with
+a throwaway `postgres:17.12-alpine` service container (production's major version), on every pull
+request and before every deploy (`deploy` has `needs: test`). Under GitHub Actions a missing
+`EMAIL_TEST_DATABASE_URL` fails these tests instead of skipping them. Never point the variable at the
+shared Postgres or any live database. No golangci-lint yet: it reports 49 issues (email-api-43).
 
 ## Deploy
 Push to `main` → `.github/workflows/deploy.yml` on the self-hosted runner → `~/deploy/email-api`:

@@ -12,8 +12,59 @@ on:
         description: "Deploy the Cloudflare Email Worker even if worker/ and the inbound secret are unchanged"
         type: boolean
         default: false
+  # Pull requests run the test job only (below); the deploy job never runs for them.
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
 jobs:
+  # The full suite, including the Postgres-backed mail gateway and device
+  # credential tests that the Dockerfile gate has to skip (a build has no
+  # database). Runs on a GitHub-hosted runner (free for this public repo), so a
+  # pull request never reaches the Mini's self-hosted runner from here. The
+  # database is a service container that lives and dies with this job: nothing
+  # here can reach the shared Postgres or any live data.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        # Same major version as production (docker-services-postgres-1 runs 17).
+        image: postgres:17.12-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # Set, so internal/testenv runs the database tests here; under GitHub
+      # Actions a missing value fails them instead of skipping them.
+      EMAIL_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          test -z "$(gofmt -l .)" || (echo "gofmt: files need formatting:" && gofmt -l . && exit 1)
+      - name: go mod tidy
+        run: go mod tidy -diff
+      - name: go vet
+        run: go vet ./...
+      - name: go test (with Postgres)
+        run: go test -count=1 ./...
+
   deploy:
+    # Nothing deploys until the full suite above passed, and never from a PR.
+    needs: test
+    if: github.event_name != 'pull_request'
     runs-on: self-hosted
     steps:
       - name: Deploy
