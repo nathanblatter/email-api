@@ -60,7 +60,8 @@ Mint per consumer with `docker compose exec api email-api keygen <name>` in `~/d
 `https://email.nathanblatter.com/mcp` is an RFC 9728 protected resource whose authorization
 server is Squawk (`internal/connector`). Claude registers itself at Squawk, Nathan approves the
 connector in the Squawk console with his passkey, and the resulting ES256 tokens (aud = this
-service's Squawk id, scope `write`) are verified against Squawk's JWKS; connector sends carry
+service's Squawk id, scope `write`, sub `owner`: any other subject gets 403 `owner_only`) are
+verified against Squawk's JWKS; connector sends carry
 `actor=claude-connector`. Env: `EMAIL_PUBLIC_URL`, `EMAIL_AUTH_ISSUER` (default Squawk),
 `EMAIL_AUTH_SERVICE_ID` (required). The old in-app OAuth server and its `oauth_*` tables are gone
 (dropped at startup).

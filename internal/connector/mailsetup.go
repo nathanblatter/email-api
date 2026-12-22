@@ -199,7 +199,7 @@ func (h *setupHandler) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims, err := h.v.Verify(r.Context(), tok)
-	if err != nil || claims.Subject != "owner" {
+	if err != nil || claims.Subject != Subject {
 		fail("only the owner can add a mail device")
 		return
 	}
