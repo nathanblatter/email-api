@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,11 +40,17 @@ func newSquawk(t *testing.T) *fakeSquawk {
 	return f
 }
 
+// token signs an owner token, the kind the phone connector presents.
 func (f *fakeSquawk) token(t *testing.T, aud, scope string) string {
+	t.Helper()
+	return f.tokenFor(t, Subject, aud, scope)
+}
+
+func (f *fakeSquawk) tokenFor(t *testing.T, sub, aud, scope string) string {
 	t.Helper()
 	hdr, _ := json.Marshal(map[string]string{"alg": "ES256", "typ": "at+jwt", "kid": "k1"})
 	now := time.Now()
-	body, _ := json.Marshal(map[string]any{"iss": f.srv.URL, "sub": "usr:owner", "aud": aud, "scope": scope, "client_id": "nbc_x",
+	body, _ := json.Marshal(map[string]any{"iss": f.srv.URL, "sub": sub, "aud": aud, "scope": scope, "client_id": "nbc_x",
 		"iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "jti": "j1"})
 	input := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(body)
 	digest := sha256.Sum256([]byte(input))
@@ -105,6 +112,36 @@ func TestHandler(t *testing.T) {
 	}
 	if rec := do("/mcp", sq.token(t, "svc_mail", "read write")); rec.Code != 200 || gotActor != Actor {
 		t.Fatalf("valid token: %d actor=%q", rec.Code, gotActor)
+	}
+	// Only the owner: a pool user or a service is refused whatever its scope,
+	// and the MCP handler never runs.
+	for _, sub := range []string{"usr:usr_abc123", "usr:owner", "svc:svc_mail", "svc:svc_other", "Owner", "owner ", ""} {
+		gotActor = ""
+		for _, p := range []string{"/mcp", "/mcp/x"} {
+			rec := do(p, sq.tokenFor(t, sub, "svc_mail", "read write"))
+			if rec.Code != 403 || gotActor != "" || !strings.Contains(rec.Body.String(), "owner_only") {
+				t.Fatalf("sub %q on %s: %d actor=%q body=%s", sub, p, rec.Code, gotActor, rec.Body.String())
+			}
+		}
+	}
+	// The owner still gets through after the refusals, on both routes.
+	for _, p := range []string{"/mcp", "/mcp/x"} {
+		gotActor = ""
+		if rec := do(p, sq.token(t, "svc_mail", "write")); rec.Code != 200 || gotActor != Actor {
+			t.Fatalf("owner on %s: %d actor=%q", p, rec.Code, gotActor)
+		}
+	}
+	// A token that does not verify is a 401, not a 403: garbage, a tampered
+	// signature, and an owner token signed by a key Squawk does not publish.
+	good := sq.token(t, "svc_mail", "write")
+	forged := newSquawk(t)
+	forged.srv.Close()
+	forged.srv = sq.srv // same issuer, different key
+	for name, tok := range map[string]string{"garbage": "not-a-jwt", "tampered": good[:len(good)-4] + "AAAA", "forged": forged.token(t, "svc_mail", "write")} {
+		gotActor = ""
+		if rec := do("/mcp", tok); rec.Code != 401 || gotActor != "" {
+			t.Fatalf("%s token: %d actor=%q", name, rec.Code, gotActor)
+		}
 	}
 	// Nothing else exists on the public host.
 	for _, p := range []string{"/", "/health", "/send", "/oauth/token", "/.well-known/oauth-authorization-server"} {

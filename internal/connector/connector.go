@@ -25,6 +25,11 @@ import (
 // Actor is how connector traffic shows up on sends and in logs.
 const Actor = "claude-connector"
 
+// Subject is the sub claim Squawk puts on tokens the owner approved with the
+// owner passkey. Nothing else may use the public surface: a pool user
+// ("usr:<id>") or a service ("svc:<id>") is refused whatever its scope.
+const Subject = "owner"
+
 // Config is what the public mux needs.
 type Config struct {
 	PublicURL string     // https origin the tunnel forwards, e.g. https://email.nathanblatter.com
@@ -45,7 +50,7 @@ func Handler(cfg Config, mcp http.Handler) (http.Handler, string, error) {
 	origin := u.Scheme + "://" + u.Host
 	v := squawk.NewVerifier(cfg.Issuer, cfg.ServiceID, squawk.WithResource(origin+"/mcp"))
 	guard := func(next http.Handler) http.Handler {
-		return squawk.RequireToken(v)(squawk.RequireScope("write")(withActor(next)))
+		return squawk.RequireToken(v)(squawk.RequireScope("write")(OwnerOnly(withActor(next))))
 	}
 	pm := http.NewServeMux()
 	pm.Handle("GET /.well-known/oauth-protected-resource/mcp", squawk.ProtectedResourceMetadata(v, "email-api", []string{"read", "write"}))
@@ -55,6 +60,21 @@ func Handler(cfg Config, mcp http.Handler) (http.Handler, string, error) {
 		cfg.Mail.mount(pm, origin, cfg.Issuer, v)
 	}
 	return pm, u.Hostname(), nil
+}
+
+// OwnerOnly runs after RequireToken and refuses every subject but the owner.
+func OwnerOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, ok := squawk.FromContext(r.Context())
+		if !ok || c.Subject != Subject {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="auth", error="insufficient_scope", error_description="owner only"`)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"owner_only"}` + "\n"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // withActor stamps connector requests with the fixed actor name.
