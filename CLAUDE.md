@@ -92,7 +92,8 @@ inbox as nathan@nathanblatter.com. Added 2026-10-25 (flightdeck email-api-22).
   `MAIL_PROXY_PROTOCOL=false` and a throwaway DATABASE_URL; drive it with python imaplib/smtplib.
 
 ## Verify
-`gofmt -l . && go vet ./... && go test ./...` — the Dockerfile runs the same, so the image is the gate.
+`gofmt -l . && go mod tidy -diff && go vet ./... && go test ./...` — the Dockerfile runs the same, so
+the image is the gate.
 
 ## Deploy
 Push to `main` → `.github/workflows/deploy.yml` on the self-hosted runner → `~/deploy/email-api`:
@@ -100,7 +101,11 @@ build, then `--scale api=2 --no-recreate`, wait for the new container's health, 
 (zero downtime behind the Caddy edge `app`, which owns port 4500 and the tunnel targets). An
 unhealthy new container is removed and the old one keeps serving.
 Never hand-deploy. Runtime secrets live in `~/deploy/email-api/.env` (see `.env.example`); the
-workflow also deploys `worker/` with wrangler using `CLOUDFLARE_API_TOKEN` from that file.
+workflow also deploys `worker/` with wrangler using `CLOUDFLARE_API_TOKEN` from that file, but only
+when `worker/` or `EMAIL_INBOUND_SECRET` differs from what the last successful worker deploy recorded
+(`.git/worker-deployed` in the deploy checkout: the `worker/` tree hash and a fingerprint of the
+secret). To force it, run the workflow by hand with `deploy_worker` ticked. `worker/node_modules` is
+removed after every deploy.
 
 ## Gotchas
 - Brevo counts recipients, not messages; so does the budget. Default budget 250 leaves room for

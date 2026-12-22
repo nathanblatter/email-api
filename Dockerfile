@@ -7,6 +7,9 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN test -z "$(gofmt -l .)" || (echo "gofmt: files need formatting:" && gofmt -l . && exit 1)
+# go.mod and go.sum must be what `go mod tidy` would write: prints the diff and fails
+# the build otherwise. Needs the Go module proxy (it reads modules the build itself does not).
+RUN go mod tidy -diff
 RUN go vet ./... && go test ./...
 ARG VERSION=docker
 RUN go build -ldflags="-s -w -X main.Version=${VERSION}" -o /email-api ./cmd/email-api

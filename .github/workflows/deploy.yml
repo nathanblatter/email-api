@@ -8,6 +8,10 @@ on:
         description: "Recreate the Caddy edge container (brief port blip; only when its image/compose config changed)"
         type: boolean
         default: false
+      deploy_worker:
+        description: "Deploy the Cloudflare Email Worker even if worker/ and the inbound secret are unchanged"
+        type: boolean
+        default: false
 jobs:
   deploy:
     runs-on: self-hosted
@@ -61,25 +65,40 @@ jobs:
                 docker stop "$OLD_CONTAINER" >/dev/null && docker rm "$OLD_CONTAINER" >/dev/null
                 echo "Old container retired."
               fi
-              docker image prune -f --filter label=none >/dev/null 2>&1 || true
 
               # SQS bridge (auth-service outbox): same freshly built image. A
               # brief restart is fine; SQS holds the messages meanwhile.
               docker compose up -d bridge inbound mailgw
               echo "Bridges and mail gateway up."
 
+              # Nothing runs on the previous build any more: drop this
+              # project's untagged images (compose labels what it builds), and
+              # nobody else's.
+              docker image prune -f --filter label=com.docker.compose.project=email-api >/dev/null 2>&1 || true
+
               # Inbound Email Worker. Token + secret come from the host .env, never from GitHub.
+              # Deployed only when that would change something: worker/ or the
+              # inbound secret differs from what the last successful worker
+              # deploy recorded (in .git, so no reset or checkout touches it),
+              # or the run was started with deploy_worker. No record = deploy.
               export CLOUDFLARE_API_TOKEN=$(grep -E '^CLOUDFLARE_API_TOKEN=' .env | cut -d= -f2-)
               export CLOUDFLARE_ACCOUNT_ID=$(grep -E '^CLOUDFLARE_ACCOUNT_ID=' .env | cut -d= -f2-)
               INBOUND_SECRET=$(grep -E '^EMAIL_INBOUND_SECRET=' .env | cut -d= -f2-)
-              if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$INBOUND_SECRET" ]; then
-                export PATH=/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:$PATH
-                cd worker && npm ci --silent
-                npx wrangler deploy
-                printf '%s' "$INBOUND_SECRET" | npx wrangler secret put INBOUND_SECRET
-                echo "Email Worker deployed."
-              else
+              WORKER_STATE="$(git rev-parse HEAD:worker) $(printf '%s' "$INBOUND_SECRET" | git hash-object --stdin | cut -c1-16)"
+              WORKER_RECORD="$(git rev-parse --git-dir)/worker-deployed"
+              rm -rf worker/node_modules
+              if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$INBOUND_SECRET" ]; then
                 echo "Skipping worker deploy (CLOUDFLARE_API_TOKEN / EMAIL_INBOUND_SECRET unset)."
+              elif [ "${{ inputs.deploy_worker }}" != "true" ] && [ "$(cat "$WORKER_RECORD" 2>/dev/null || true)" = "$WORKER_STATE" ]; then
+                echo "Email Worker unchanged since its last deploy; skipping."
+              else
+                export PATH=/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:$PATH
+                WORKER_OK=true
+                (cd worker && npm ci --silent && npx wrangler deploy && printf '%s' "$INBOUND_SECRET" | npx wrangler secret put INBOUND_SECRET) || WORKER_OK=false
+                rm -rf worker/node_modules
+                if [ "$WORKER_OK" != "true" ]; then echo "ERROR: Email Worker deploy failed (the api deploy above succeeded)"; exit 1; fi
+                printf '%s\n' "$WORKER_STATE" > "$WORKER_RECORD"
+                echo "Email Worker deployed."
               fi
               exit 0
             elif [ "$STATUS" = "unhealthy" ]; then
