@@ -3,6 +3,7 @@ package mail
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/smtp"
 	"time"
@@ -21,6 +22,9 @@ type Sender interface {
 type SMTPSender struct {
 	Addr    string
 	Timeout time.Duration
+	// Log receives the warning when QUIT fails after the relay accepted a
+	// message. Nil means slog.Default().
+	Log *slog.Logger
 }
 
 func (s *SMTPSender) timeout() time.Duration {
@@ -63,9 +67,22 @@ func (s *SMTPSender) Send(ctx context.Context, from string, rcpts []string, raw 
 		return fmt.Errorf("smtp write: %w", err)
 	}
 	if err := w.Close(); err != nil {
+		// Includes a lost or timed-out reply to the end of data: whether the
+		// relay took the message is then unknown, and it stays an error
+		// (duplicate-safe retries are email-api-45).
 		return fmt.Errorf("smtp end of data: %w", err)
 	}
-	return c.Quit()
+	// The relay answered 2xx to the end of data: it owns the message now.
+	// A failed QUIT (reset, timeout, 4xx) cannot undo that, and returning it
+	// would spool the message and send it a second time (email-api-44).
+	if err := c.Quit(); err != nil {
+		log := s.Log
+		if log == nil {
+			log = slog.Default()
+		}
+		log.Warn("smtp quit failed after the relay accepted the message; treating the send as done", "relay", s.Addr, "err", err)
+	}
+	return nil
 }
 
 func (s *SMTPSender) Ping(ctx context.Context) error {

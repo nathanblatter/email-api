@@ -77,7 +77,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	var sender mail.Sender = &mail.SMTPSender{Addr: cfg.SMTPAddr()}
+	var sender mail.Sender = &mail.SMTPSender{Addr: cfg.SMTPAddr(), Log: log}
 	if len(cfg.SESDomains) > 0 {
 		ses, err := mail.OpenSES(context.Background(), cfg.SESRegion)
 		if err != nil {
