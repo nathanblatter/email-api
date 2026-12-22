@@ -13,8 +13,10 @@ import (
 )
 
 // DefaultMaxUploadMB is the request-body cap and the largest single linked
-// file when EMAIL_MAX_UPLOAD_MB is not set.
-const DefaultMaxUploadMB = 100
+// file when EMAIL_MAX_UPLOAD_MB is not set. Uploads are buffered, so a body
+// near this size costs several times as much memory; whether to lower it is
+// an open decision (flightdeck email-api), not something to change in passing.
+const DefaultMaxUploadMB = 1024
 
 type Config struct {
 	Addr   string // listen address, e.g. ":4500"
@@ -153,10 +155,6 @@ func FromEnv() (Config, error) {
 		return c, err
 	}
 	c.MaxMessageBytes = int64(mb) << 20
-	// Uploads are buffered: one JSON /send holding an N MB file takes about
-	// 5N MB of memory while it is decoded (measured 2026-12-21), and the api
-	// container shares the Docker VM with everything else on the Mini. The
-	// old default of 1024 let a single request ask for about 5 GB.
 	up, err := envInt("EMAIL_MAX_UPLOAD_MB", DefaultMaxUploadMB)
 	if err != nil {
 		return c, err

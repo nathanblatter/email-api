@@ -68,7 +68,7 @@ its name.
   expiring link (`EMAIL_FILES_TTL`, default 30 days) appended to the text and HTML bodies and
   returned in the response as `links`. Links are served from `https://file.nathanblatter.com/f/<token>/<name>`
   by a separate public listener (`:4501`, behind a Cloudflare tunnel) that knows only that route.
-  Single files up to `EMAIL_MAX_UPLOAD_MB` (default 100; uploads are held in memory, about five times the file size per request, so raise it with care). Inline (`content_id`) images are never linked.
+  Single files up to `EMAIL_MAX_UPLOAD_MB` (default 1024). Inline (`content_id`) images are never linked.
 
 Responses:
 
