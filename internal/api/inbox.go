@@ -79,10 +79,12 @@ func (s *Server) mountInbox(mux *http.ServeMux, svc *inbox.Service) {
 		unread, _ := svc.Store.Unread(r.Context())
 		writeJSON(w, http.StatusOK, map[string]any{"count": len(list), "unread": unread, "messages": list})
 	})))
-	// ownedBy enforces the optional to= scope on single-message routes: when
-	// set, a message not delivered to that envelope recipient is a 404, so a
-	// per-address consumer can never read or touch another mailbox's mail
-	// by guessing ids. Same semantics as List's To filter.
+	// ownedBy enforces the optional to= scope on every single-message route
+	// (read, attachment, mark-read, delete): when set, a message not delivered
+	// to that envelope recipient is a 404, so a consumer that passes to= can
+	// never read or touch another mailbox's mail by guessing ids. Same
+	// semantics as List's To filter. The scope is chosen by the caller: a key
+	// that omits to= still reaches every mailbox (per-key scopes: email-api-28).
 	ownedBy := func(w http.ResponseWriter, r *http.Request) (*inbox.Message, bool) {
 		m, err := svc.Store.Get(r.Context(), r.PathValue("id"))
 		if err != nil {
@@ -95,6 +97,15 @@ func (s *Server) mountInbox(mux *http.ServeMux, svc *inbox.Service) {
 		}
 		return m, true
 	}
+	// inScope is ownedBy for routes that do not need the message itself: it
+	// only loads the message when the caller asked for a scope.
+	inScope := func(w http.ResponseWriter, r *http.Request) bool {
+		if strings.TrimSpace(r.URL.Query().Get("to")) == "" {
+			return true
+		}
+		_, ok := ownedBy(w, r)
+		return ok
+	}
 	mux.Handle("GET /inbox/{id}", s.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m, ok := ownedBy(w, r)
 		if !ok {
@@ -103,6 +114,9 @@ func (s *Server) mountInbox(mux *http.ServeMux, svc *inbox.Service) {
 		writeJSON(w, http.StatusOK, m)
 	})))
 	mux.Handle("GET /inbox/{id}/attachments/{aid}", s.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !inScope(w, r) {
+			return
+		}
 		meta, body, err := svc.Store.Attachment(r.Context(), r.PathValue("id"), r.PathValue("aid"))
 		if err != nil {
 			s.inboxErr(w, err)
@@ -116,10 +130,8 @@ func (s *Server) mountInbox(mux *http.ServeMux, svc *inbox.Service) {
 		_, _ = io.Copy(w, body)
 	})))
 	mux.Handle("POST /inbox/{id}/read", s.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("to") != "" {
-			if _, ok := ownedBy(w, r); !ok {
-				return
-			}
+		if !inScope(w, r) {
+			return
 		}
 		if err := svc.Store.MarkRead(r.Context(), r.PathValue("id"), r.URL.Query().Get("read") != "false"); err != nil {
 			s.inboxErr(w, err)
@@ -128,6 +140,9 @@ func (s *Server) mountInbox(mux *http.ServeMux, svc *inbox.Service) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})))
 	mux.Handle("DELETE /inbox/{id}", s.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !inScope(w, r) {
+			return
+		}
 		if err := svc.Store.Delete(r.Context(), r.PathValue("id")); err != nil {
 			s.inboxErr(w, err)
 			return

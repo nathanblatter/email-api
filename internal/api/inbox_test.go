@@ -98,12 +98,46 @@ func TestInboundAndInboxRoutes(t *testing.T) {
 	if res.StatusCode != 200 || string(b) != "x,y" || !strings.Contains(res.Header.Get("Content-Disposition"), "a.csv") {
 		t.Fatalf("%d %q %v", res.StatusCode, b, res.Header)
 	}
+	// The attachment route honours the same scope (email-api-28).
+	getAtt := func(query string) (int, string) {
+		req, _ := http.NewRequest("GET", api.URL+"/inbox/"+id+"/attachments/"+aid+query, nil)
+		req.Header.Set("X-API-Key", "secret")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+	if c, b := getAtt("?to=other@nathanblatter.com"); c != 404 || strings.Contains(b, "x,y") {
+		t.Fatalf("scoped attachment of another mailbox should 404 without the bytes, got %d %q", c, b)
+	}
+	if c, b := getAtt("?to=HELLO@nathanblatter.com"); c != 200 || b != "x,y" {
+		t.Fatalf("scoped attachment of own mailbox should 200, got %d %q", c, b)
+	}
 	if c, _ := do(t, api, "POST", "/inbox/"+id+"/read", "secret", "", nil); c != 200 {
 		t.Fatalf("mark read %d", c)
 	}
 	if _, o := do(t, api, "GET", "/inbox", "secret", "", nil); o["unread"].(float64) != 0 {
 		t.Fatalf("unread after read: %v", o)
 	}
+	// So does delete: a mismatch is a 404 and the message survives.
+	if c, _ := do(t, api, "DELETE", "/inbox/"+id+"?to=other@nathanblatter.com", "secret", "", nil); c != 404 {
+		t.Fatalf("scoped delete of another mailbox should 404, got %d", c)
+	}
+	if c, _ := do(t, api, "GET", "/inbox/"+id, "secret", "", nil); c != 200 {
+		t.Fatalf("message must survive a refused scoped delete, got %d", c)
+	}
+	if c, _ := do(t, api, "DELETE", "/inbox/"+id+"?to=HELLO@nathanblatter.com", "secret", "", nil); c != 200 {
+		t.Fatalf("scoped delete of own mailbox should 200, got %d", c)
+	}
+	if c, _ := do(t, api, "GET", "/inbox/"+id, "secret", "", nil); c != 404 {
+		t.Fatalf("after scoped delete %d", c)
+	}
+	// Unscoped delete (the web inbox's call) is unchanged.
+	_, out = post("hook", rawMail)
+	id = out["id"].(string)
 	if c, _ := do(t, api, "DELETE", "/inbox/"+id, "secret", "", nil); c != 200 {
 		t.Fatalf("delete %d", c)
 	}
