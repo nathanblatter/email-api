@@ -30,14 +30,24 @@ jobs:
 
           # Edge + tunnel: never recreated by a routine deploy (that would drop
           # the port). A changed Caddyfile is hot-reloaded instead.
+          #
+          # `up` also reconciles the dependencies of the services it is given
+          # (tunnel -> app -> api), and the api image was rebuilt just above:
+          # without --no-deps or --no-recreate, compose recreates the running
+          # api container in place on the new build, before the health gate
+          # below (email-api-41). Only the rollover further down may start a
+          # new api container.
           if [ "${{ inputs.recreate_edge }}" = "true" ]; then
             echo "Recreating edge (requested)"
-            docker compose up -d --force-recreate app
+            docker compose up -d --force-recreate --no-deps app
           else
+            # Dependencies stay in on this line so a first install gets its api
+            # container; --no-recreate keeps every existing container as it is.
             docker compose up -d --no-recreate app
             # The tunnel publishes no port, so letting compose recreate it on a
             # config/image change (e.g. a cloudflared security bump) is safe.
-            docker compose up -d tunnel
+            # The tunnel only: --no-deps leaves app and api alone.
+            docker compose up -d --no-deps tunnel
             docker compose exec -T app caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile || echo "caddy reload skipped"
           fi
 
@@ -68,7 +78,9 @@ jobs:
 
               # SQS bridge (auth-service outbox): same freshly built image. A
               # brief restart is fine; SQS holds the messages meanwhile.
-              docker compose up -d bridge inbound mailgw
+              # --no-deps: these three only, never the edge they depend on (a
+              # changed `app` definition waits for recreate_edge).
+              docker compose up -d --no-deps bridge inbound mailgw
               echo "Bridges and mail gateway up."
 
               # Nothing runs on the previous build any more: drop this

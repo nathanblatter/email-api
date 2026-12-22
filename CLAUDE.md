@@ -100,6 +100,10 @@ Push to `main` → `.github/workflows/deploy.yml` on the self-hosted runner → 
 build, then `--scale api=2 --no-recreate`, wait for the new container's health, retire the old
 (zero downtime behind the Caddy edge `app`, which owns port 4500 and the tunnel targets). An
 unhealthy new container is removed and the old one keeps serving.
+Every `docker compose up` in the workflow that names a service with dependencies carries
+`--no-deps` or `--no-recreate`: a plain
+`up -d <service>` also recreates that service's dependencies when their image or config changed,
+which put the new api build live before the health gate (email-api-41). Keep it that way.
 Never hand-deploy. Runtime secrets live in `~/deploy/email-api/.env` (see `.env.example`); the
 workflow also deploys `worker/` with wrangler using `CLOUDFLARE_API_TOKEN` from that file, but only
 when `worker/` or `EMAIL_INBOUND_SECRET` differs from what the last successful worker deploy recorded
