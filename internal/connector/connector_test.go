@@ -144,7 +144,7 @@ func TestHandler(t *testing.T) {
 		}
 	}
 	// Nothing else exists on the public host.
-	for _, p := range []string{"/", "/health", "/send", "/oauth/token", "/.well-known/oauth-authorization-server"} {
+	for _, p := range []string{"/", "/health", "/healthz", "/send", "/oauth/token", "/.well-known/oauth-authorization-server"} {
 		if rec := do(p, sq.token(t, "svc_mail", "write")); rec.Code != 404 {
 			t.Fatalf("%s on public host: %d", p, rec.Code)
 		}

@@ -21,6 +21,10 @@ type fakeSender struct {
 	fail error
 	sent []string
 	raws [][]byte
+	// pings counts Ping calls: each one stands for an SMTP session with the
+	// relay (and an SES GetAccount call) in production.
+	pings    int
+	pingHook func(context.Context)
 }
 
 func (f *fakeSender) Send(_ context.Context, from string, rcpts []string, raw []byte) error {
@@ -33,11 +37,33 @@ func (f *fakeSender) Send(_ context.Context, from string, rcpts []string, raw []
 	f.raws = append(f.raws, raw)
 	return nil
 }
-func (f *fakeSender) Ping(context.Context) error { return f.fail }
+func (f *fakeSender) Ping(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pings++
+	if f.pingHook != nil {
+		f.pingHook(ctx)
+	}
+	return f.fail
+}
+
+func (f *fakeSender) pinged() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pings
+}
+
+func (f *fakeSender) setFail(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fail = err
+}
 
 type fakePager struct {
 	mu    sync.Mutex
 	pages []string
+	pings int
+	down  error
 }
 
 func (p *fakePager) Page(_ context.Context, text string) error {
@@ -46,7 +72,18 @@ func (p *fakePager) Page(_ context.Context, text string) error {
 	p.pages = append(p.pages, text)
 	return nil
 }
-func (p *fakePager) Ping(context.Context) error { return nil }
+func (p *fakePager) Ping(context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pings++
+	return p.down
+}
+
+func (p *fakePager) pinged() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pings
+}
 
 type clock struct{ t time.Time }
 

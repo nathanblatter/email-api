@@ -16,7 +16,8 @@ over budget, mail is spooled until the next UTC day instead of bouncing.
 
 | Method | Path            | Auth | Description |
 |--------|-----------------|------|-------------|
-| GET    | `/health`       | no   | relay / iMessage / quota status, sent today, queued count |
+| GET    | `/health`       | no   | relay / iMessage / quota status, sent today, queued count. The relay, SES, iMessage and Redis checks are shared for 30 s; counts are live |
+| GET    | `/healthz`      | no   | liveness (`ok`) for the container healthcheck; touches no dependency |
 | POST   | `/send`         | yes  | send one email (JSON or multipart form) |
 | POST   | `/send/batch`   | yes  | send many; per-message results |
 | GET    | `/queue`        | yes  | list spooled messages |

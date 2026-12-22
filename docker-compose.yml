@@ -73,8 +73,11 @@ services:
     networks:
       - default
       - services
+    # Liveness only: /healthz answers from the process alone. The deep check
+    # (relay, SES, iMessage API, Redis) is GET /health, read by the web inbox
+    # and the email_health tool, and is not something to run every 15 s.
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4500/health"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4500/healthz"]
       interval: 15s
       timeout: 5s
       retries: 3

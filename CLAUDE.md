@@ -105,7 +105,15 @@ workflow also deploys `worker/` with wrangler using `CLOUDFLARE_API_TOKEN` from 
 ## Gotchas
 - Brevo counts recipients, not messages; so does the budget. Default budget 250 leaves room for
   personal-site's own contact-form sends, which do NOT go through this service (yet).
-- `/health` returns 200 even when degraded (it is the container liveness probe); read `status`.
+- `/health` returns 200 even when degraded; read `status`. It is the deep check: its relay / SES /
+  iMessage API / Redis checks are cached for 30 s (`service.Options.HealthTTL`) and shared by
+  concurrent callers, while `queued`, `sent_today` and `spool_error` are live. A send that contradicts
+  the cached relay state drops the cache, so an outage mail has hit shows on the next read; one that
+  nothing has sent into shows within 30 s. The container healthcheck uses `GET /healthz` instead
+  (liveness only, no outside call): never point a frequent probe at `/health`.
+- `/mcp` bodies are capped like the send routes, on the keyed port and the public connector, by
+  `internal/bodylimit` (`EMAIL_MAX_UPLOAD_MB` x 4/3 + 1 MB): a larger declared Content-Length gets 413
+  before anything is read; a chunked body is cut off at the cap.
 - Spool files are safe to delete by hand; `dead/` holds gave-up messages for forensics.
 - A spool file named `*.json.claim.<unix nanos>` is being sent right now by one of the api
   processes (claimed by rename so two retry passes cannot both send it). Leave live ones alone;
