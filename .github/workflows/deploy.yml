@@ -19,6 +19,15 @@ on:
 permissions:
   contents: read
 
+# One run per branch at a time, in push order. The test job runs on parallel
+# hosted runners, so without this a later push could finish its tests first and
+# deploy before an earlier one, which would then roll the Mini back to older
+# code. A newer waiting run replaces an older waiting one; a run that has
+# started is never cancelled (a deploy must not be cut off mid-rollover).
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # The full suite, including the Postgres-backed mail gateway and device
   # credential tests that the Dockerfile gate has to skip (a build has no
