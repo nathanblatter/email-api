@@ -8,6 +8,13 @@ services:
       # Tailscale-only, like imessage-api (8899) and flightdeck (4300).
       - "100.79.61.79:4500:4500"
     volumes:
+      # Read when the container starts, and only then: a single-file mount
+      # stays pinned to the file that existed at start, so once git replaces
+      # a changed Caddyfile this path is missing inside the container until
+      # the next restart. Deploys therefore reload from stdin (deploy.yml,
+      # email-api-42); nothing should read this path in a running container.
+      # Keep the file where it is: a container whose mounted file is gone
+      # from the host cannot start again.
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
     depends_on:
       - api

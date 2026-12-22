@@ -104,6 +104,16 @@ Every `docker compose up` in the workflow that names a service with dependencies
 `--no-deps` or `--no-recreate`: a plain
 `up -d <service>` also recreates that service's dependencies when their image or config changed,
 which put the new api build live before the health gate (email-api-41). Keep it that way.
+The edge is never recreated by a routine deploy. A changed `Caddyfile` is hot-reloaded by piping
+the checkout's file into `caddy reload --config -` (stdin): the container's single-file mount goes
+missing inside the container whenever git replaces the file, so the mounted path is only good at
+container start (email-api-42). The blob id of the last Caddyfile the edge accepted is kept in
+`.git/caddy-applied`; when it matches, the deploy prints one line and does not reload. A reload that
+was needed and failed stops the run, with an error annotation, before the api rollover (Caddy keeps
+its previous config). Do not move or rename `Caddyfile` without a `recreate_edge` run in the same
+change: the running container cannot restart once its mounted file is gone from the host. Changes to
+the `app` service itself (image, ports, mounts) still need the workflow run by hand with
+`recreate_edge` (brief port blip).
 Never hand-deploy. Runtime secrets live in `~/deploy/email-api/.env` (see `.env.example`); the
 workflow also deploys `worker/` with wrangler using `CLOUDFLARE_API_TOKEN` from that file, but only
 when `worker/` or `EMAIL_INBOUND_SECRET` differs from what the last successful worker deploy recorded

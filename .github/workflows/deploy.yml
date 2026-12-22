@@ -29,7 +29,7 @@ jobs:
           docker compose build --build-arg VERSION="${GITHUB_SHA::7}" api
 
           # Edge + tunnel: never recreated by a routine deploy (that would drop
-          # the port). A changed Caddyfile is hot-reloaded instead.
+          # the port). A changed Caddyfile is hot-reloaded instead (below).
           #
           # `up` also reconciles the dependencies of the services it is given
           # (tunnel -> app -> api), and the api image was rebuilt just above:
@@ -37,9 +37,19 @@ jobs:
           # api container in place on the new build, before the health gate
           # below (email-api-41). Only the rollover further down may start a
           # new api container.
+          # One reload attempt against an edge that was already running (a
+          # refused Caddyfile is refused the same way every time); several
+          # against one that has only just started and may not be listening on
+          # its admin endpoint yet.
+          CADDY_TRIES=1
+          if [ -z "$(docker compose ps -q --status running app 2>/dev/null || true)" ]; then CADDY_TRIES=10; fi
           if [ "${{ inputs.recreate_edge }}" = "true" ]; then
             echo "Recreating edge (requested)"
             docker compose up -d --force-recreate --no-deps app
+            # The new container read the Caddyfile as it started. The reload
+            # below then changes nothing, but it proves Caddy came up on this
+            # file.
+            CADDY_TRIES=10
           else
             # Dependencies stay in on this line so a first install gets its api
             # container; --no-recreate keeps every existing container as it is.
@@ -48,7 +58,40 @@ jobs:
             # config/image change (e.g. a cloudflared security bump) is safe.
             # The tunnel only: --no-deps leaves app and api alone.
             docker compose up -d --no-deps tunnel
-            docker compose exec -T app caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile || echo "caddy reload skipped"
+          fi
+
+          # Hot-reload the edge when the Caddyfile is not the one it last took.
+          # The file goes in on stdin, never through the container's mount: the
+          # single-file bind mount is pinned to the file that existed when the
+          # container started, and `git reset --hard` replaces a changed
+          # Caddyfile with a new file, so inside the container the path is gone
+          # exactly when there is something to reload (email-api-42).
+          # The record lives in .git (no reset or checkout touches it) and holds
+          # the blob id of the last Caddyfile the edge accepted; no record means
+          # reload. An unchanged Caddyfile needs nothing and says so in one line.
+          # A reload that was needed and failed stops the deploy here, before
+          # the api rollover: Caddy refuses a bad config as a whole and keeps
+          # serving the previous one, so nothing has changed and nothing is
+          # half-applied; fix the Caddyfile (or the edge) and run again.
+          CADDY_STATE=$(git rev-parse HEAD:Caddyfile)
+          CADDY_RECORD="$(git rev-parse --git-dir)/caddy-applied"
+          if [ "${{ inputs.recreate_edge }}" != "true" ] && [ "$(cat "$CADDY_RECORD" 2>/dev/null || true)" = "$CADDY_STATE" ]; then
+            echo "Caddyfile unchanged since the edge last loaded it; no reload."
+          else
+            CADDY_OK=false
+            for i in $(seq 1 "$CADDY_TRIES"); do
+              if docker compose exec -T app caddy reload --config - --adapter caddyfile < Caddyfile; then
+                CADDY_OK=true
+                break
+              fi
+              if [ "$i" -lt "$CADDY_TRIES" ]; then sleep 2; fi
+            done
+            if [ "$CADDY_OK" != "true" ]; then
+              echo "::error title=Caddy reload failed::The edge did not take the Caddyfile of ${GITHUB_SHA::7}; the api rollover was not started. See the caddy error above."
+              exit 1
+            fi
+            printf '%s\n' "$CADDY_STATE" > "$CADDY_RECORD"
+            echo "Caddy edge is on the Caddyfile of ${GITHUB_SHA::7} (${CADDY_STATE::7})."
           fi
 
           # Zero-downtime: run the new api beside the old one, switch once the
