@@ -94,6 +94,12 @@ inbox as nathan@nathanblatter.com. Added 2026-10-25 (flightdeck email-api-22).
 ## Verify
 `gofmt -l . && go mod tidy -diff && go vet ./... && go test ./...` — the Dockerfile runs the same, so
 the image is the gate.
+The mail gateway and device-credential tests that need Postgres (`internal/imapd/integration_test.go`,
+`internal/maildev`) are skipped unless `EMAIL_TEST_DATABASE_URL` names a Postgres server you may create
+databases on, e.g. `EMAIL_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres go test ./...`.
+Each test creates its own `email_api_test_<random>` database and drops it; object storage is an
+in-memory stand-in (`internal/testenv`). The Dockerfile gate has no database, so there they skip:
+run them by hand before changing `internal/imapd` or `internal/maildev` (email-api-25).
 
 ## Deploy
 Push to `main` → `.github/workflows/deploy.yml` on the self-hosted runner → `~/deploy/email-api`:
