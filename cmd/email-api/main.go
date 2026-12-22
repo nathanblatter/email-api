@@ -169,7 +169,7 @@ func main() {
 	// else stays Tailscale-only. Enforced in-app by Host, so a misconfigured
 	// tunnel cannot widen exposure.
 	if cfg.PublicURL != "" {
-		ccfg := connector.Config{PublicURL: cfg.PublicURL, Issuer: cfg.AuthIssuer, ServiceID: cfg.AuthServiceID}
+		ccfg := connector.Config{PublicURL: cfg.PublicURL, Issuer: cfg.AuthIssuer, ServiceID: cfg.AuthServiceID, MaxUploadBytes: cfg.MaxUploadBytes}
 		if setup := mailSetup(cfg, pg, log); setup != nil {
 			ccfg.Mail = setup
 			log.Info("apple mail setup page enabled", "path", "/mail")

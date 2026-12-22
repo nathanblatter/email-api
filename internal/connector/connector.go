@@ -20,6 +20,7 @@ import (
 	squawk "github.com/nathanblatter/squawk/client"
 
 	"github.com/nathanblatter/email-api/internal/auth"
+	"github.com/nathanblatter/email-api/internal/bodylimit"
 )
 
 // Actor is how connector traffic shows up on sends and in logs.
@@ -36,6 +37,10 @@ type Config struct {
 	Issuer    string     // Squawk, e.g. https://squawk.nathanblatter.com
 	ServiceID string     // this service's id in Squawk (the token audience)
 	Mail      *MailSetup // optional: the owner-only Apple Mail setup page at /mail
+	// MaxUploadBytes is the upload cap (EMAIL_MAX_UPLOAD_MB), applied to /mcp
+	// bodies exactly as on the keyed port. Zero leaves room for a plain
+	// message only (see bodylimit.Bytes).
+	MaxUploadBytes int64
 }
 
 // Handler builds the public mux and returns it with the public hostname.
@@ -54,6 +59,9 @@ func Handler(cfg Config, mcp http.Handler) (http.Handler, string, error) {
 	}
 	pm := http.NewServeMux()
 	pm.Handle("GET /.well-known/oauth-protected-resource/mcp", squawk.ProtectedResourceMetadata(v, "email-api", []string{"read", "write"}))
+	// Capped inside the guard: a request without a valid owner token is
+	// refused before its size matters, and an oversized one before it is read.
+	mcp = bodylimit.Handler(cfg.MaxUploadBytes, mcp)
 	pm.Handle("/mcp", guard(mcp))
 	pm.Handle("/mcp/", guard(mcp))
 	if cfg.Mail != nil {

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/nathanblatter/email-api/internal/auth"
+	"github.com/nathanblatter/email-api/internal/bodylimit"
 	"github.com/nathanblatter/email-api/internal/inbox"
 	"github.com/nathanblatter/email-api/internal/mail"
 	"github.com/nathanblatter/email-api/internal/service"
@@ -35,12 +36,18 @@ func New(svc *service.Service, keys auth.Keys, maxUpload int64, log *slog.Logger
 	mux.Handle("/", ui.Handler())
 	s.mountInbox(mux, in)
 	mux.HandleFunc("GET /health", s.health)
+	// Liveness for the container healthcheck: answers from this process alone
+	// and never touches a dependency. /health is the deep check.
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	mux.Handle("POST /send", s.auth(http.HandlerFunc(s.send)))
 	mux.Handle("POST /send/batch", s.auth(http.HandlerFunc(s.sendBatch)))
 	mux.Handle("POST /send/raw", s.auth(http.HandlerFunc(s.sendRaw)))
 	mux.Handle("GET /queue", s.auth(http.HandlerFunc(s.queue)))
 	mux.Handle("POST /queue/retry", s.auth(http.HandlerFunc(s.retry)))
 	if mcp != nil {
+		// The MCP handler reads the whole body into memory, so it gets the
+		// same cap as the send routes. Auth runs first.
+		mcp = bodylimit.Handler(maxUpload, mcp)
 		mux.Handle("/mcp", s.auth(mcp))
 		mux.Handle("/mcp/", s.auth(mcp))
 	}
@@ -75,8 +82,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 // 1:1 to the JSON names (to/cc/bcc may repeat or be comma-separated).
 func (s *Server) parseMessage(r *http.Request) (*mail.Message, error) {
 	ct := r.Header.Get("Content-Type")
-	// Base64 inflates attachments by ~4/3; allow that plus headroom.
-	r.Body = http.MaxBytesReader(nil, r.Body, s.maxBytes*4/3+1<<20)
+	bodylimit.Reader(r, s.maxBytes)
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		if err := r.ParseMultipartForm(64 << 20); err != nil {
 			return nil, &mail.ValidationError{Msg: "bad multipart form: " + err.Error()}
@@ -170,7 +176,7 @@ type batchResponse struct {
 }
 
 func (s *Server) sendBatch(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(nil, r.Body, s.maxBytes*4/3+1<<20)
+	bodylimit.Reader(r, s.maxBytes)
 	var req batchRequest
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()

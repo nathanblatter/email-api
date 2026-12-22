@@ -30,7 +30,10 @@ type Options struct {
 	UnmeteredDomains []string
 	SpoolMaxAge      time.Duration
 	PageInterval     time.Duration
-	Now              func() time.Time
+	// HealthTTL is how long Health reuses its dependency checks (relay, SES,
+	// iMessage API, Redis) before asking them again. Default 30 s.
+	HealthTTL time.Duration
+	Now       func() time.Time
 }
 
 type Service struct {
@@ -56,6 +59,15 @@ type Service struct {
 	stuck    map[string]*spool.Entry
 	// removeEntry is spool.Delete; a field only so tests can make it fail.
 	removeEntry func(*spool.Entry) error
+
+	// Health's dependency checks, cached for HealthTTL (see deps).
+	hmu       sync.Mutex
+	hDeps     depState
+	hAt       time.Time
+	hValid    bool
+	hGen      uint64        // bumped by every invalidation
+	hWait     chan struct{} // non-nil while a check is running; closed when it ends
+	usedStale bool          // a send changed today's count since hDeps.used was read
 }
 
 func New(sender mail.Sender, pager fallback.Pager, sp *spool.Spool, q *quota.Counter, fs files.Store, log *slog.Logger, opt Options) *Service {
@@ -70,6 +82,9 @@ func New(sender mail.Sender, pager fallback.Pager, sp *spool.Spool, q *quota.Cou
 	}
 	if opt.SpoolMaxAge <= 0 {
 		opt.SpoolMaxAge = 48 * time.Hour
+	}
+	if opt.HealthTTL <= 0 {
+		opt.HealthTTL = 30 * time.Second
 	}
 	if log == nil {
 		log = slog.Default()
@@ -209,7 +224,13 @@ func (s *Service) reserve(ctx context.Context, from string, n int) (ok bool, use
 			}
 		}
 	}
-	return s.quota.Reserve(ctx, n)
+	ok, used = s.quota.Reserve(ctx, n)
+	if ok {
+		s.hmu.Lock()
+		s.usedStale = true
+		s.hmu.Unlock()
+	}
+	return ok, used
 }
 
 func (s *Service) deliver(ctx context.Context, p *mail.Prepared) (Result, error) {
@@ -232,6 +253,7 @@ func (s *Service) deliver(ctx context.Context, p *mail.Prepared) (Result, error)
 	}
 
 	if err := s.sender.Send(ctx, p.From.Address, rcpts, p.Raw); err != nil {
+		s.relaySeen(false)
 		entry.Reason = spool.ReasonRelayDown
 		entry.Attempts, entry.LastError, entry.LastTry = 1, err.Error(), s.opt.Now()
 		if perr := s.spool.Put(entry); perr != nil {
@@ -242,6 +264,7 @@ func (s *Service) deliver(ctx context.Context, p *mail.Prepared) (Result, error)
 			shortErr(err), s.opt.SpoolMaxAge, p.From.Address, strings.Join(rcpts, ", "), p.Subject, entry.Preview))
 		return Result{ID: p.ID, Status: "queued", Recipients: rcpts, Reason: string(entry.Reason), Fallback: fb, Error: err.Error()}, nil
 	}
+	s.relaySeen(true)
 	s.log.Info("sent", "id", p.ID, "actor", auth.ActorFrom(ctx), "from", p.From.Address, "to", rcpts, "subject", p.Subject)
 	return Result{ID: p.ID, Status: "sent", Recipients: rcpts}, nil
 }
@@ -377,6 +400,7 @@ func (s *Service) RetryOnce(ctx context.Context) (delivered, remaining, dead int
 		e.Attempts++
 		e.LastTry = now
 		if err := s.sender.Send(ctx, e.From, e.Rcpts, e.Raw); err != nil {
+			s.relaySeen(false)
 			e.LastError = err.Error()
 			if perr := s.spool.Put(e); perr != nil {
 				spoolErr = errors.Join(spoolErr, fmt.Errorf("requeue %s: %w", e.ID, perr))
@@ -386,6 +410,7 @@ func (s *Service) RetryOnce(ctx context.Context) (delivered, remaining, dead int
 			continue
 		}
 		delivered++
+		s.relaySeen(true)
 		s.log.Info("delivered from spool", "id", e.ID, "attempts", e.Attempts)
 		if err := s.removeEntry(e); err != nil {
 			// The mail went out but its file is still there. Without this it
@@ -500,21 +525,25 @@ type Health struct {
 	SpoolError string `json:"spool_error,omitempty"`
 }
 
+// Health is the deep check behind GET /health and the email_health tool.
+// What this process knows by itself (queue depth, spool trouble) is read on
+// every call. What costs a call to something else (an SMTP session with the
+// relay, SES GetAccount, the iMessage API, Redis) is asked at most once per
+// HealthTTL and shared by every caller in between, so a dashboard or a probe
+// cannot turn into thousands of outside calls a day. A send that contradicts
+// the cached relay state drops it, so an outage that mail has already hit
+// shows on the next call rather than a TTL later.
 func (s *Service) Health(ctx context.Context) Health {
-	h := Health{Status: "ok", Relay: "ok", IMessage: "ok", Quota: s.quota.Backend(), Files: "unconfigured",
-		Queued: s.spool.Count(), SentToday: s.quota.Used(ctx), DailyBudget: s.quota.Budget}
-	if err := s.sender.Ping(ctx); err != nil {
-		h.Relay, h.RelayError, h.Status = "down", err.Error(), "degraded"
+	d := s.deps(ctx)
+	h := Health{Status: "ok", Relay: "ok", IMessage: d.imessage, Quota: s.quota.Backend(), Files: "unconfigured",
+		Queued: s.spool.Count(), SentToday: d.used, DailyBudget: s.quota.Budget}
+	if d.relayErr != "" {
+		h.Relay, h.RelayError, h.Status = "down", d.relayErr, "degraded"
 	}
 	if s.files.Configured() {
 		h.Files = "minio"
 	}
-	if s.pager == nil {
-		h.IMessage = "unconfigured"
-	} else if err := s.pager.Ping(ctx); err != nil {
-		h.IMessage = "down"
-	}
-	if err := s.quota.Ping(ctx); err != nil {
+	if d.quotaDown {
 		h.Quota, h.Status = "redis-unreachable", "degraded"
 	}
 	if h.Queued > 0 {
@@ -527,6 +556,129 @@ func (s *Service) Health(ctx context.Context) Health {
 		h.Status = "degraded"
 	}
 	return h
+}
+
+// depState is one round of dependency checks.
+type depState struct {
+	relayErr  string // "" = every relay answered
+	imessage  string // ok | down | unconfigured
+	quotaDown bool   // Redis configured but unreachable
+	used      int    // recipients counted today
+}
+
+// probeTimeout bounds one round of checks. Each check has its own shorter
+// limits; this is the backstop that keeps a hung dependency from holding
+// every /health caller.
+const probeTimeout = 10 * time.Second
+
+// deps returns the cached checks, refreshing them when they are older than
+// HealthTTL. Concurrent callers share one refresh.
+func (s *Service) deps(ctx context.Context) depState {
+	for {
+		s.hmu.Lock()
+		if s.hValid && s.opt.Now().Sub(s.hAt) < s.opt.HealthTTL {
+			if !s.usedStale {
+				d := s.hDeps
+				s.hmu.Unlock()
+				return d
+			}
+			// Only the count moved (this process sent mail): re-read it and
+			// keep the rest. Sends that land meanwhile set the flag again.
+			s.usedStale = false
+			s.hmu.Unlock()
+			used := s.quota.Used(ctx)
+			s.hmu.Lock()
+			s.hDeps.used = used
+			d := s.hDeps
+			s.hmu.Unlock()
+			return d
+		}
+		wait := s.hWait
+		if wait == nil {
+			break // still holding hmu: this caller runs the check
+		}
+		s.hmu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			// The caller gave up; hand back the last round, marked as such
+			// if there has never been one.
+			s.hmu.Lock()
+			d := s.hDeps
+			s.hmu.Unlock()
+			if d.imessage == "" {
+				d = depState{relayErr: "health check not finished: " + ctx.Err().Error(), imessage: "down"}
+			}
+			return d
+		}
+	}
+	done := make(chan struct{})
+	s.hWait = done
+	gen := s.hGen
+	s.usedStale = false
+	s.hmu.Unlock()
+
+	// Detached from the caller: a probe that hangs up early must not leave a
+	// half-finished, wrong answer in the cache for everyone else.
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeTimeout)
+	d := s.probe(pctx)
+	cancel()
+
+	s.hmu.Lock()
+	s.hDeps, s.hAt = d, s.opt.Now()
+	// A send that failed while the checks ran makes this round suspect: serve
+	// it to the callers already waiting, but check again on the next call.
+	s.hValid = gen == s.hGen
+	s.hWait = nil
+	s.hmu.Unlock()
+	close(done)
+	return d
+}
+
+// probe asks every dependency once, all at the same time.
+func (s *Service) probe(ctx context.Context) depState {
+	d := depState{imessage: "ok"}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := s.sender.Ping(ctx); err != nil {
+			d.relayErr = err.Error()
+		}
+	}()
+	if s.pager == nil {
+		d.imessage = "unconfigured"
+	} else {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.pager.Ping(ctx); err != nil {
+				d.imessage = "down"
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		d.quotaDown = s.quota.Ping(ctx) != nil
+		d.used = s.quota.Used(ctx)
+	}()
+	wg.Wait()
+	return d
+}
+
+// relaySeen records what a real send just learned about the relay. When it
+// contradicts the cached check (mail failed while /health says ok, or mail
+// went out while it says down), the cache is dropped so the next Health call
+// asks again instead of repeating a stale answer for the rest of the TTL.
+func (s *Service) relaySeen(ok bool) {
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	if s.hWait == nil && (!s.hValid || (s.hDeps.relayErr == "") == ok) {
+		return
+	}
+	s.hValid = false
+	s.hGen++
 }
 
 // IsValidation reports whether err came from request validation.

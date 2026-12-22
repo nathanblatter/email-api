@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/nathanblatter/email-api/internal/bodylimit"
 	"github.com/nathanblatter/email-api/internal/mail"
 )
 
@@ -17,7 +18,7 @@ type rawRequest struct {
 }
 
 func (s *Server) sendRaw(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(nil, r.Body, s.maxBytes*4/3+1<<20)
+	bodylimit.Reader(r, s.maxBytes)
 	var req rawRequest
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()

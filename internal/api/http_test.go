@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nathanblatter/email-api/internal/auth"
@@ -21,8 +22,9 @@ import (
 )
 
 type fakeSender struct {
-	fail error
-	raws [][]byte
+	fail  error
+	raws  [][]byte
+	pings atomic.Int32 // relay checks: an SMTP session and an SES call each in production
 }
 
 func (f *fakeSender) Send(_ context.Context, _ string, _ []string, raw []byte) error {
@@ -32,7 +34,7 @@ func (f *fakeSender) Send(_ context.Context, _ string, _ []string, raw []byte) e
 	f.raws = append(f.raws, raw)
 	return nil
 }
-func (f *fakeSender) Ping(context.Context) error { return f.fail }
+func (f *fakeSender) Ping(context.Context) error { f.pings.Add(1); return f.fail }
 
 func newServer(t *testing.T) (*httptest.Server, *fakeSender) {
 	t.Helper()
