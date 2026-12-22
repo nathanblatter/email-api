@@ -166,12 +166,20 @@ See `.env.example`. Secrets come from `.env`; everything else defaults in `docke
 
 ```bash
 go test ./...            # unit + MCP transport tests, no network
+# + mail gateway / device credential tests, against a disposable Postgres only
+# (port 55432: 5432 on the Mini is the shared Postgres):
+docker run -d --rm --name email-api-testdb -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:55432:5432 postgres:17.12-alpine
+EMAIL_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55432/postgres go test ./...
+docker rm -f email-api-testdb
 go run ./cmd/email-api   # needs EMAIL_API_KEY; SMTP_HOST=127.0.0.1 to use the host-published postfix
 ```
 
 ## Deploy
 
-Push to `main`. The self-hosted runner on the Mac Mini pulls into `~/deploy/email-api`,
+Push to `main`. First the `test` job runs gofmt, `go mod tidy -diff`, vet and the full
+test suite on a GitHub-hosted runner, with a throwaway Postgres service container for the
+database-backed tests (pull requests run only this job). Once it passes, the self-hosted
+runner on the Mac Mini pulls into `~/deploy/email-api`,
 builds the image (the Dockerfile runs gofmt + vet + tests before compiling, so a red
 suite can't produce an image), then does a zero-downtime rollover: a Caddy edge (`app`)
 owns the port and the tunnel targets, the new `api` container starts beside the old

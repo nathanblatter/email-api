@@ -7,7 +7,9 @@
 // database named email_api_test_<random>, dropped when the test ends; nothing
 // else on the server is read or written. Without the variable the test is
 // skipped, which is what happens in the Dockerfile gate (a build has no
-// database).
+// database). The test job in .github/workflows/deploy.yml gives one (a
+// throwaway service container), and under GitHub Actions a missing variable
+// fails the test instead, so CI can never pass by skipping these.
 //
 // S3 is an in-process stand-in that keeps objects in memory.
 package testenv
@@ -46,6 +48,9 @@ func DatabaseURL(t testing.TB) string {
 	t.Helper()
 	base := strings.TrimSpace(os.Getenv(EnvDatabaseURL))
 	if base == "" {
+		if os.Getenv("GITHUB_ACTIONS") == "true" {
+			t.Fatal(EnvDatabaseURL + " is not set; the CI test job must provide a database")
+		}
 		t.Skip(EnvDatabaseURL + " is not set; skipping a test that needs Postgres")
 	}
 	u, err := url.Parse(base)
