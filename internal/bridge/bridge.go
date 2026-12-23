@@ -30,6 +30,12 @@ type Request struct {
 	Subject string `json:"subject"`
 	Text    string `json:"text"`
 	From    string `json:"from,omitempty"`
+	// Key is the SQS message id, passed on as the idempotency key so that a
+	// redelivery after a timeout does not send a second email. Not part of
+	// the queue contract or the body: it travels as a header, which an
+	// email-api too old to know it ignores (an unknown body field is a 400,
+	// and the bridge drops mail on a 400).
+	Key string `json:"-"`
 }
 
 // Message is one received queue entry. Handle is what DeleteMessage needs.
@@ -133,6 +139,7 @@ func (b *Bridge) handle(ctx context.Context, m Message) {
 		b.delete(ctx, log, m)
 		return
 	}
+	req.Key = m.ID
 	log = log.With("to", redactAddr(req.To), "subject_len", len(req.Subject), "text_len", len(req.Text))
 
 	outcome, detail, err := b.Sender.Send(ctx, req)

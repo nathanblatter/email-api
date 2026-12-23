@@ -15,6 +15,8 @@ type rawRequest struct {
 	From       string   `json:"from"`
 	Recipients []string `json:"recipients"`
 	Raw        []byte   `json:"raw"`
+
+	IdempotencyKey string `json:"idempotency_key"`
 }
 
 func (s *Server) sendRaw(w http.ResponseWriter, r *http.Request) {
@@ -26,14 +28,15 @@ func (s *Server) sendRaw(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, &mail.ValidationError{Msg: "invalid JSON body: " + err.Error()})
 		return
 	}
-	res, err := s.svc.SendRaw(r.Context(), req.From, req.Recipients, req.Raw)
+	key, err := idempotencyKey(r, req.IdempotencyKey)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	code := http.StatusOK
-	if res.Status == "queued" {
-		code = http.StatusAccepted
+	res, err := s.svc.SendRaw(r.Context(), key, req.From, req.Recipients, req.Raw)
+	if err != nil {
+		s.fail(w, err)
+		return
 	}
-	writeJSON(w, code, res)
+	writeResult(w, res)
 }

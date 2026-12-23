@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // EnvDatabaseURL names the variable that turns the database-backed tests on.
@@ -104,6 +105,18 @@ func CreateDatabase(t testing.TB) string {
 		t.Fatalf("create %s: %v", name, err)
 	}
 	return dsn
+}
+
+// Pool opens a connection pool on a database from CreateDatabase. Two pools on
+// one database stand for two processes.
+func Pool(t testing.TB, dsn string) *pgxpool.Pool {
+	t.Helper()
+	pool, err := pgxpool.New(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
 }
 
 // S3 is an in-memory object store that answers the few S3 calls the inbox

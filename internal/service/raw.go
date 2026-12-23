@@ -15,8 +15,20 @@ import (
 // SendRaw delivers a message a mail client already composed (SMTP submission
 // from Apple Mail via the mail gateway). The bytes go to the relay unchanged
 // except that any Bcc header is removed; the From domain and size limit are
-// enforced exactly like Send, and the budget, spool and pager apply.
-func (s *Service) SendRaw(ctx context.Context, from string, rcpts []string, raw []byte) (Result, error) {
+// enforced exactly like Send, and the budget, spool and pager apply. key is
+// the caller's idempotency key ("" for none).
+func (s *Service) SendRaw(ctx context.Context, key, from string, rcpts []string, raw []byte) (Result, error) {
+	if strings.TrimSpace(key) == "" {
+		return s.sendRaw(ctx, "", from, rcpts, raw, nil)
+	}
+	envelope := func() []string { return (&mail.Message{To: rcpts}).Recipients() }
+	return s.once(ctx, key, rawFingerprint(from, rcpts, raw), envelope, func(ctx context.Context, id string, record func(Result)) (Result, error) {
+		return s.sendRaw(ctx, id, from, rcpts, raw, record)
+	})
+}
+
+// sendRaw makes up an id when it is given none.
+func (s *Service) sendRaw(ctx context.Context, id, from string, rcpts []string, raw []byte, record func(Result)) (Result, error) {
 	bad := func(format string, a ...any) (Result, error) {
 		err := &mail.ValidationError{Msg: fmt.Sprintf(format, a...)}
 		return Result{Status: "rejected", Error: err.Error()}, err
@@ -55,12 +67,13 @@ func (s *Service) SendRaw(ctx context.Context, from string, rcpts []string, raw 
 	if dec, err := new(mimeDecoder).DecodeHeader(subject); err == nil {
 		subject = dec
 	}
-	id, err := rawID()
-	if err != nil {
-		return Result{Status: "rejected", Error: err.Error()}, err
+	if id == "" {
+		if id, err = rawID(); err != nil {
+			return Result{Status: "rejected", Error: err.Error()}, err
+		}
 	}
 	p := &mail.Prepared{ID: id, From: fa, To: to, Subject: subject, Text: "(composed in a mail client)", Raw: raw, CreatedAt: time.Now()}
-	return s.deliver(ctx, p)
+	return s.deliver(ctx, p, record)
 }
 
 func domainAllowed(addr string, lists ...[]string) bool {

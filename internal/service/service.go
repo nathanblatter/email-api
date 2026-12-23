@@ -16,6 +16,7 @@ import (
 	"github.com/nathanblatter/email-api/internal/auth"
 	"github.com/nathanblatter/email-api/internal/fallback"
 	"github.com/nathanblatter/email-api/internal/files"
+	"github.com/nathanblatter/email-api/internal/idempotency"
 	"github.com/nathanblatter/email-api/internal/mail"
 	"github.com/nathanblatter/email-api/internal/quota"
 	"github.com/nathanblatter/email-api/internal/spool"
@@ -33,7 +34,13 @@ type Options struct {
 	// HealthTTL is how long Health reuses its dependency checks (relay, SES,
 	// iMessage API, Redis) before asking them again. Default 30 s.
 	HealthTTL time.Duration
-	Now       func() time.Time
+	// Keys remembers idempotency keys. Nil: keys are accepted but not honoured,
+	// and results say so.
+	Keys *idempotency.Store
+	// KeyWait is how long a repeat waits for the first request's result before
+	// it is told in_progress. Default 25 s.
+	KeyWait time.Duration
+	Now     func() time.Time
 }
 
 type Service struct {
@@ -86,6 +93,9 @@ func New(sender mail.Sender, pager fallback.Pager, sp *spool.Spool, q *quota.Cou
 	if opt.HealthTTL <= 0 {
 		opt.HealthTTL = 30 * time.Second
 	}
+	if opt.KeyWait <= 0 {
+		opt.KeyWait = defaultKeyWait
+	}
 	if log == nil {
 		log = slog.Default()
 	}
@@ -95,7 +105,7 @@ func New(sender mail.Sender, pager fallback.Pager, sp *spool.Spool, q *quota.Cou
 // Result is what every send reports, for HTTP and MCP alike.
 type Result struct {
 	ID         string   `json:"id,omitempty"`
-	Status     string   `json:"status"` // sent | queued | rejected
+	Status     string   `json:"status"` // sent | queued | rejected | in_progress
 	Recipients []string `json:"recipients,omitempty"`
 	Reason     string   `json:"reason,omitempty"`   // for queued: relay_down | daily_budget
 	Fallback   string   `json:"fallback,omitempty"` // for queued: imessage | none
@@ -103,12 +113,25 @@ type Result struct {
 	Error      string   `json:"error,omitempty"`
 	// Links are attachments that were uploaded and linked instead of attached.
 	Links []files.Link `json:"links,omitempty"`
+	// Idempotency says what the caller's key did: see KeyReplayed and friends.
+	Idempotency string `json:"idempotency,omitempty"`
 }
 
 // Send validates and delivers one message. A *mail.ValidationError means the
 // caller's input was bad; any other error is internal. A queued message is
-// not an error: it is accepted and will be retried.
+// not an error: it is accepted and will be retried. With an idempotency key,
+// a repeat of the same message returns the first result instead of sending.
 func (s *Service) Send(ctx context.Context, m *mail.Message) (Result, error) {
+	if m == nil || strings.TrimSpace(m.IdempotencyKey) == "" {
+		return s.send(ctx, m, nil)
+	}
+	return s.once(ctx, m.IdempotencyKey, fingerprint(m), m.Recipients, func(ctx context.Context, id string, record func(Result)) (Result, error) {
+		m.ID = id
+		return s.send(ctx, m, record)
+	})
+}
+
+func (s *Service) send(ctx context.Context, m *mail.Message, record func(Result)) (Result, error) {
 	links, err := s.linkify(ctx, m)
 	if err != nil {
 		return Result{Status: "rejected", Error: err.Error()}, err
@@ -117,7 +140,7 @@ func (s *Service) Send(ctx context.Context, m *mail.Message) (Result, error) {
 	if err != nil {
 		return Result{Status: "rejected", Error: err.Error()}, err
 	}
-	res, err := s.deliver(ctx, p)
+	res, err := s.deliver(ctx, p, record)
 	res.Links = links
 	return res, err
 }
@@ -233,7 +256,13 @@ func (s *Service) reserve(ctx context.Context, from string, n int) (ok bool, use
 	return ok, used
 }
 
-func (s *Service) deliver(ctx context.Context, p *mail.Prepared) (Result, error) {
+// deliver hands the message to the relay or, failing that, the spool. record
+// (nil without an idempotency key) is called the moment either has it, before
+// the slow page to the phone, and again once the page's outcome is known.
+func (s *Service) deliver(ctx context.Context, p *mail.Prepared, record func(Result)) (Result, error) {
+	if record == nil {
+		record = func(Result) {}
+	}
 	rcpts := p.Recipients()
 	entry := &spool.Entry{
 		ID: p.ID, From: p.From.Address, Rcpts: rcpts, Subject: p.Subject,
@@ -247,9 +276,12 @@ func (s *Service) deliver(ctx context.Context, p *mail.Prepared) (Result, error)
 			return Result{Status: "rejected", Error: "spool: " + err.Error()}, err
 		}
 		s.log.Warn("daily budget reached; queued", "id", p.ID, "used", used, "budget", s.quota.Budget, "retry_after", reset)
-		fb := s.page(ctx, fmt.Sprintf("📧 email-api: daily send budget reached (%d/%d). Queued until %s UTC:\n\nFrom: %s\nTo: %s\nSubject: %s",
+		res := Result{ID: p.ID, Status: "queued", Recipients: rcpts, Reason: string(entry.Reason), RetryAfter: reset.Format(time.RFC3339)}
+		record(res)
+		res.Fallback = s.page(ctx, fmt.Sprintf("📧 email-api: daily send budget reached (%d/%d). Queued until %s UTC:\n\nFrom: %s\nTo: %s\nSubject: %s",
 			used, s.quota.Budget, reset.Format("Jan 2 15:04"), p.From.Address, strings.Join(rcpts, ", "), p.Subject))
-		return Result{ID: p.ID, Status: "queued", Recipients: rcpts, Reason: string(entry.Reason), Fallback: fb, RetryAfter: reset.Format(time.RFC3339)}, nil
+		record(res)
+		return res, nil
 	}
 
 	if err := s.sender.Send(ctx, p.From.Address, rcpts, p.Raw); err != nil {
@@ -260,13 +292,18 @@ func (s *Service) deliver(ctx context.Context, p *mail.Prepared) (Result, error)
 			return Result{Status: "rejected", Error: "relay failed and spool failed: " + perr.Error()}, perr
 		}
 		s.log.Error("relay failed; queued", "id", p.ID, "err", err)
-		fb := s.page(ctx, fmt.Sprintf("📧 email-api: mail relay DOWN (%s). Queued, will retry for %s:\n\nFrom: %s\nTo: %s\nSubject: %s\n\n%s",
+		res := Result{ID: p.ID, Status: "queued", Recipients: rcpts, Reason: string(entry.Reason), Error: err.Error()}
+		record(res)
+		res.Fallback = s.page(ctx, fmt.Sprintf("📧 email-api: mail relay DOWN (%s). Queued, will retry for %s:\n\nFrom: %s\nTo: %s\nSubject: %s\n\n%s",
 			shortErr(err), s.opt.SpoolMaxAge, p.From.Address, strings.Join(rcpts, ", "), p.Subject, entry.Preview))
-		return Result{ID: p.ID, Status: "queued", Recipients: rcpts, Reason: string(entry.Reason), Fallback: fb, Error: err.Error()}, nil
+		record(res)
+		return res, nil
 	}
 	s.relaySeen(true)
 	s.log.Info("sent", "id", p.ID, "actor", auth.ActorFrom(ctx), "from", p.From.Address, "to", rcpts, "subject", p.Subject)
-	return Result{ID: p.ID, Status: "sent", Recipients: rcpts}, nil
+	res := Result{ID: p.ID, Status: "sent", Recipients: rcpts}
+	record(res)
+	return res, nil
 }
 
 // SendBatch sends messages in order. One bad message does not stop the rest;

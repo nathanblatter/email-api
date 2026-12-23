@@ -34,12 +34,15 @@ type sendIn struct {
 	HTML        string            `json:"html,omitempty" jsonschema:"HTML body"`
 	Attachments []attachmentIn    `json:"attachments,omitempty"`
 	Headers     map[string]string `json:"headers,omitempty" jsonschema:"extra headers such as X-Priority; core headers cannot be overridden"`
+
+	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"your own unique name for this email (e.g. a UUID, up to 255 ASCII characters). Always set it, and if you have to call again for the same email, reuse the same key with the same content: it is then not sent twice. Remembered for 24 hours. Use a new key for a different email"`
 }
 
 func (in sendIn) toMessage() (*mail.Message, error) {
 	m := &mail.Message{
 		From: in.From, To: in.To, Cc: in.Cc, Bcc: in.Bcc, ReplyTo: in.ReplyTo,
 		Subject: in.Subject, Text: in.Text, HTML: in.HTML, Headers: in.Headers,
+		IdempotencyKey: in.IdempotencyKey,
 	}
 	for _, a := range in.Attachments {
 		var content []byte
@@ -82,7 +85,7 @@ func NewHandler(svc *service.Service, in *inbox.Service, version string) http.Ha
 	server := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "email", Version: version}, nil)
 
 	addTool(server, &mcpsdk.Tool{Name: "send_email",
-		Description: "Send one email from a nathanblatter.com or byuisresearch.com address (routed to the right relay by domain). Returns status sent (delivered to relay) or queued (relay down or daily budget spent; retried automatically and paged to Nathan's phone)."},
+		Description: "Send one email from a nathanblatter.com or byuisresearch.com address (routed to the right relay by domain). Returns status sent (delivered to relay) or queued (relay down or daily budget spent; retried automatically and paged to Nathan's phone). Always pass idempotency_key; after a timeout, a dropped connection or any unclear answer, call again with the same key and the same content, and you get the first result instead of a second email. Status in_progress means the first call has no result yet: wait and call again with the same key. In the result, idempotency=replayed means nothing was sent by this call, resent means an interrupted earlier attempt was sent again (a duplicate is possible), unavailable means the key could not be checked."},
 		func(ctx context.Context, in sendIn) (service.Result, error) {
 			m, err := in.toMessage()
 			if err != nil {
@@ -96,7 +99,7 @@ func NewHandler(svc *service.Service, in *inbox.Service, version string) http.Ha
 		})
 
 	addTool(server, &mcpsdk.Tool{Name: "send_batch_email",
-		Description: "Send several emails in one call (each with its own recipients/subject/body). Results are per message; one bad message does not stop the others."},
+		Description: "Send several emails in one call (each with its own recipients/subject/body). Results are per message; one bad message does not stop the others. Give every message its own idempotency_key; to retry after a timeout or a partial result, send the same batch again with the same keys and only the messages that did not go out are sent. See send_email for in_progress and the idempotency field."},
 		func(ctx context.Context, in batchIn) (any, error) {
 			// results[i] always answers in.Messages[i]: a message that fails
 			// conversion keeps its slot instead of moving to the front.

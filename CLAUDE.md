@@ -10,7 +10,7 @@ marketing features and tracking are out of scope.
 - Layout: `cmd/email-api` (wiring) · `internal/mail` (validation + MIME + SMTP) ·
   `internal/service` (delivery policy: send → spool → page → retry) · `internal/spool`
   (one JSON file per queued message) · `internal/quota` (daily budget in Redis, memory fallback) ·
-  `internal/fallback` (iMessage pager) · `internal/api` (HTTP) · `internal/mcpserver` (MCP tools) ·
+  `internal/idempotency` (send keys in Postgres) · `internal/fallback` (iMessage pager) · `internal/api` (HTTP) · `internal/mcpserver` (MCP tools) ·
   `internal/bridge` (SQS outbox consumer + SES inbound consumer). Compose services: `app` (Caddy edge) ·
   `api` · `bridge` · `inbound` · `tunnel`.
 - Relay: `postfix` service in `~/docker-services` (→ Brevo). Reached over the external
@@ -33,7 +33,9 @@ marketing features and tracking are out of scope.
   nothing public changes. 2xx/4xx → delete (4xx is logged as an error: retrying cannot fix a bad
   message); 5xx/429/network → keep (SQS redelivers, DLQ after 5 receives). Env: `SQS_QUEUE_URL`
   (empty = idle, never exits), `AWS_REGION`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (SDK chain),
-  `BRIDGE_API_URL`, `BRIDGE_API_KEY`. Never logs the key or message text.
+  `BRIDGE_API_URL`, `BRIDGE_API_KEY`. Never logs the key or message text. The SQS message id goes along
+  as the `Idempotency-Key` header (never a body field: an older api answers 400 to an unknown field, and
+  the bridge drops mail on a 400), so a redelivery does not send a second email.
 
 - byuisresearch.com (second domain, 2026-10-22): everything on AWS, DNS stays in Route 53 (zone
   `Z07173382LY2R2TMZRD27`, also hosts ai./hh./menu./kateri. — never touch those records). Sending:
@@ -145,6 +147,11 @@ removed after every deploy.
 - `/mcp` bodies are capped like the send routes, on the keyed port and the public connector, by
   `internal/bodylimit` (`EMAIL_MAX_UPLOAD_MB` x 4/3 + 1 MB): a larger declared Content-Length gets 413
   before anything is read; a chunked body is cut off at the cap.
+- Idempotency keys (email-api-45; caller's view in README "Retrying safely"): `service/keyed.go` claims
+  (actor, key) in `send_keys` before the relay call and records the result right after the relay or spool
+  has the message. The table never holds bodies, subjects, recipients or raw keys, only hashes. Three times
+  must stay in order: `keyedTimeout` (90 s) + the SMTP sender's 60 s < `idempotency.Lease` (3 min) < the
+  5 minutes in which SQS uses up 5 deliveries. The mail gateway sends no key yet.
 - Spool files are safe to delete by hand; `dead/` holds gave-up messages for forensics.
 - A spool file named `*.json.claim.<unix nanos>` is being sent right now by one of the api
   processes (claimed by rename so two retry passes cannot both send it). Leave live ones alone;

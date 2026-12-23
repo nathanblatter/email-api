@@ -85,6 +85,21 @@ type Message struct {
 	HTML        string            `json:"html,omitempty"`
 	Attachments []Attachment      `json:"attachments,omitempty"`
 	Headers     map[string]string `json:"headers,omitempty"`
+	// IdempotencyKey makes a repeat of this message by the same caller return
+	// the first result instead of sending again.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	// ID is the message id to send under; Prepare makes one up when empty.
+	// Never read from a request.
+	ID string `json:"-"`
+}
+
+// Recipients is the envelope recipient list of a message that is known to be
+// valid (addresses that do not parse are left out).
+func (m *Message) Recipients() []string {
+	to, _ := parseList(m.To, "to")
+	cc, _ := parseList(m.Cc, "cc")
+	bcc, _ := parseList(m.Bcc, "bcc")
+	return (&Prepared{To: to, Cc: cc, Bcc: bcc}).Recipients()
 }
 
 // Policy is what Prepare validates against.
@@ -206,9 +221,11 @@ func Prepare(m *Message, pol Policy) (*Prepared, error) {
 		}
 	}
 
-	id, err := newID()
-	if err != nil {
-		return nil, err
+	id := m.ID
+	if id == "" {
+		if id, err = newID(); err != nil {
+			return nil, err
+		}
 	}
 	now := time.Now()
 	p := &Prepared{
