@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nathanblatter/email-api/internal/auth"
@@ -69,6 +70,8 @@ type Service struct {
 	stuck    map[string]*spool.Entry
 	// removeEntry is spool.Delete; a field only so tests can make it fail.
 	removeEntry func(*spool.Entry) error
+
+	stopping atomic.Bool // shutdown has begun: start no more queued deliveries
 
 	// Health's dependency checks, cached for HealthTTL (see deps).
 	hmu       sync.Mutex
@@ -365,8 +368,11 @@ func (s *Service) page(ctx context.Context, text string) string {
 	return "imessage"
 }
 
-// RunRetries drains the spool every interval until ctx ends.
+// RunRetries drains the spool every interval until ctx ends, which is shutdown:
+// no pass, timed or manual, starts another delivery after that. It returns once
+// its own delivery in progress has finished.
 func (s *Service) RunRetries(ctx context.Context, interval time.Duration) {
+	context.AfterFunc(ctx, func() { s.stopping.Store(true) })
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -380,8 +386,12 @@ func (s *Service) RunRetries(ctx context.Context, interval time.Duration) {
 }
 
 // RetryOnce makes one pass over the spool. Exported for tests and for the
-// manual POST /queue/retry endpoint.
+// manual POST /queue/retry endpoint. When ctx ends the pass stops before the
+// next entry; the delivery in progress is finished, because cutting it off
+// would leave it unknown whether the mail went out.
 func (s *Service) RetryOnce(ctx context.Context) (delivered, remaining, dead int) {
+	caller := ctx
+	ctx = context.WithoutCancel(ctx)
 	entries, err := s.spool.List()
 	if err != nil {
 		s.log.Error("spool list failed", "err", err)
@@ -394,7 +404,11 @@ func (s *Service) RetryOnce(ctx context.Context) (delivered, remaining, dead int
 	now := s.opt.Now()
 	var busy, undeleted int
 	var spoolErr error
-	for _, e := range entries {
+	for i, e := range entries {
+		if caller.Err() != nil || s.stopping.Load() {
+			remaining += len(entries) - i
+			break
+		}
 		// Already sent, but its file would not go away: never send it again
 		// from this process, just keep trying to remove it.
 		if stuck := s.stuckEntry(e.ID); stuck != nil {

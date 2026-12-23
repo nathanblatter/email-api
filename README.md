@@ -240,6 +240,7 @@ sending server retries later, so nothing is lost. The Worker is deployed by CI f
 | Message older than `EMAIL_SPOOL_MAX_AGE` | moved to `/data/spool/dead/`, phone paged |
 | Two retry passes at once (two `api` containers during a deploy, or a manual retry) | each queued file is claimed by rename (`<file>.json.claim.<time>`) before it is sent, so only one pass sends it; a claim left by a crashed process goes back in the queue after 15 min |
 | Caller retries after a timeout, dropped connection or restart | with an idempotency key: one email, see "Retrying safely"; without one: a second email |
+| `api` container stopped (every deploy) | new connections go to the other container; requests and the queued delivery in progress are finished first, for up to 110 s, and the rest of the queue is left for the next process. Only work longer than that (a long batch, a very large upload) is cut off |
 | Ledger row cannot be written | mail is unaffected; logged as an error, `/health` reports `ledger_error` and `degraded` for 24 h |
 | Spool file cannot be deleted or rewritten | logged as an error, `/health` reports `spool_error` and `degraded`; a message that was sent but not deleted is held back for the life of the process and the phone is paged |
 | MinIO unreachable at start | mail still sends; oversized attachments are rejected with a clear error until restart |
@@ -270,5 +271,6 @@ runner on the Mac Mini pulls into `~/deploy/email-api`,
 builds the image (the Dockerfile runs gofmt + vet + tests before compiling, so a red
 suite can't produce an image), then does a zero-downtime rollover: a Caddy edge (`app`)
 owns the port and the tunnel targets, the new `api` container starts beside the old
-one, and the old one is retired only after the new one is healthy. If the new one
+one, and the old one is retired only after the new one is healthy, once it has finished the
+sends it had begun (up to 110 s). If the new one
 never becomes healthy it is removed and the old keeps serving.
