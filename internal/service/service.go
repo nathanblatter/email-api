@@ -17,6 +17,7 @@ import (
 	"github.com/nathanblatter/email-api/internal/fallback"
 	"github.com/nathanblatter/email-api/internal/files"
 	"github.com/nathanblatter/email-api/internal/idempotency"
+	"github.com/nathanblatter/email-api/internal/ledger"
 	"github.com/nathanblatter/email-api/internal/mail"
 	"github.com/nathanblatter/email-api/internal/quota"
 	"github.com/nathanblatter/email-api/internal/spool"
@@ -40,7 +41,9 @@ type Options struct {
 	// KeyWait is how long a repeat waits for the first request's result before
 	// it is told in_progress. Default 25 s.
 	KeyWait time.Duration
-	Now     func() time.Time
+	// Ledger is the durable record of outgoing mail. Nil: none is kept.
+	Ledger *ledger.Ledger
+	Now    func() time.Time
 }
 
 type Service struct {
@@ -125,7 +128,8 @@ func (s *Service) Send(ctx context.Context, m *mail.Message) (Result, error) {
 	if m == nil || strings.TrimSpace(m.IdempotencyKey) == "" {
 		return s.send(ctx, m, nil)
 	}
-	return s.once(ctx, m.IdempotencyKey, fingerprint(m), m.Recipients, func(ctx context.Context, id string, record func(Result)) (Result, error) {
+	refused := func(err error) { s.recordRefusedMessage(ctx, m, err) }
+	return s.once(ctx, m.IdempotencyKey, fingerprint(m), m.Recipients, refused, func(ctx context.Context, id string, record func(Result)) (Result, error) {
 		m.ID = id
 		return s.send(ctx, m, record)
 	})
@@ -134,10 +138,12 @@ func (s *Service) Send(ctx context.Context, m *mail.Message) (Result, error) {
 func (s *Service) send(ctx context.Context, m *mail.Message, record func(Result)) (Result, error) {
 	links, err := s.linkify(ctx, m)
 	if err != nil {
+		s.recordRefusedMessage(ctx, m, err)
 		return Result{Status: "rejected", Error: err.Error()}, err
 	}
 	p, err := mail.Prepare(m, s.opt.Policy)
 	if err != nil {
+		s.recordRefusedMessage(ctx, m, err)
 		return Result{Status: "rejected", Error: err.Error()}, err
 	}
 	res, err := s.deliver(ctx, p, record)
@@ -265,7 +271,7 @@ func (s *Service) deliver(ctx context.Context, p *mail.Prepared, record func(Res
 	}
 	rcpts := p.Recipients()
 	entry := &spool.Entry{
-		ID: p.ID, From: p.From.Address, Rcpts: rcpts, Subject: p.Subject,
+		ID: p.ID, Actor: auth.ActorFrom(ctx), From: p.From.Address, Rcpts: rcpts, Subject: p.Subject,
 		Preview: spool.Preview(p.Text, 400), Raw: p.Raw, CreatedAt: s.opt.Now(),
 	}
 
@@ -273,11 +279,14 @@ func (s *Service) deliver(ctx context.Context, p *mail.Prepared, record func(Res
 		entry.Reason = spool.ReasonBudget
 		reset := quota.NextReset(s.opt.Now())
 		if err := s.spool.Put(entry); err != nil {
+			entry.LastError = "spool: " + err.Error()
+			s.recordEntry(entry, ledger.Rejected)
 			return Result{Status: "rejected", Error: "spool: " + err.Error()}, err
 		}
-		s.log.Warn("daily budget reached; queued", "id", p.ID, "used", used, "budget", s.quota.Budget, "retry_after", reset)
+		s.log.Warn("daily budget reached; queued", "id", p.ID, "actor", entry.Actor, "used", used, "budget", s.quota.Budget, "retry_after", reset)
 		res := Result{ID: p.ID, Status: "queued", Recipients: rcpts, Reason: string(entry.Reason), RetryAfter: reset.Format(time.RFC3339)}
 		record(res)
+		s.recordEntry(entry, ledger.Queued)
 		res.Fallback = s.page(ctx, fmt.Sprintf("📧 email-api: daily send budget reached (%d/%d). Queued until %s UTC:\n\nFrom: %s\nTo: %s\nSubject: %s",
 			used, s.quota.Budget, reset.Format("Jan 2 15:04"), p.From.Address, strings.Join(rcpts, ", "), p.Subject))
 		record(res)
@@ -289,20 +298,25 @@ func (s *Service) deliver(ctx context.Context, p *mail.Prepared, record func(Res
 		entry.Reason = spool.ReasonRelayDown
 		entry.Attempts, entry.LastError, entry.LastTry = 1, err.Error(), s.opt.Now()
 		if perr := s.spool.Put(entry); perr != nil {
+			entry.LastError = "relay failed and spool failed: " + entry.LastError
+			s.recordEntry(entry, ledger.Rejected)
 			return Result{Status: "rejected", Error: "relay failed and spool failed: " + perr.Error()}, perr
 		}
-		s.log.Error("relay failed; queued", "id", p.ID, "err", err)
+		s.log.Error("relay failed; queued", "id", p.ID, "actor", entry.Actor, "err", err)
 		res := Result{ID: p.ID, Status: "queued", Recipients: rcpts, Reason: string(entry.Reason), Error: err.Error()}
 		record(res)
+		s.recordEntry(entry, ledger.Queued)
 		res.Fallback = s.page(ctx, fmt.Sprintf("📧 email-api: mail relay DOWN (%s). Queued, will retry for %s:\n\nFrom: %s\nTo: %s\nSubject: %s\n\n%s",
 			shortErr(err), s.opt.SpoolMaxAge, p.From.Address, strings.Join(rcpts, ", "), p.Subject, entry.Preview))
 		record(res)
 		return res, nil
 	}
 	s.relaySeen(true)
-	s.log.Info("sent", "id", p.ID, "actor", auth.ActorFrom(ctx), "from", p.From.Address, "to", rcpts, "subject", p.Subject)
+	s.log.Info("sent", "id", p.ID, "actor", entry.Actor, "from", p.From.Address, "to", rcpts, "subject", p.Subject)
 	res := Result{ID: p.ID, Status: "sent", Recipients: rcpts}
 	record(res)
+	entry.Attempts = 1
+	s.recordEntry(entry, ledger.Sent)
 	return res, nil
 }
 
@@ -404,7 +418,8 @@ func (s *Service) RetryOnce(ctx context.Context) (delivered, remaining, dead int
 		if now.Sub(e.CreatedAt) > s.opt.SpoolMaxAge {
 			if err := s.spool.Dead(e); err == nil {
 				dead++
-				s.log.Error("gave up on queued message", "id", e.ID, "subject", e.Subject, "last_error", e.LastError)
+				s.log.Error("gave up on queued message", "id", e.ID, "actor", e.Actor, "subject", e.Subject, "last_error", e.LastError)
+				s.recordEntry(e, ledger.Dead)
 			}
 			continue
 		}
@@ -443,12 +458,13 @@ func (s *Service) RetryOnce(ctx context.Context) (delivered, remaining, dead int
 				spoolErr = errors.Join(spoolErr, fmt.Errorf("requeue %s: %w", e.ID, perr))
 				s.log.Error("spool rewrite failed", "id", e.ID, "err", perr)
 			}
+			s.recordEntry(e, ledger.Queued)
 			remaining++
 			continue
 		}
 		delivered++
 		s.relaySeen(true)
-		s.log.Info("delivered from spool", "id", e.ID, "attempts", e.Attempts)
+		s.log.Info("delivered from spool", "id", e.ID, "actor", e.Actor, "attempts", e.Attempts)
 		if err := s.removeEntry(e); err != nil {
 			// The mail went out but its file is still there. Without this it
 			// would be sent again on every pass.
@@ -459,6 +475,8 @@ func (s *Service) RetryOnce(ctx context.Context) (delivered, remaining, dead int
 			remaining++
 			busy++
 		}
+		e.LastError = "" // it went out; what failed before is history
+		s.recordEntry(e, ledger.Sent)
 	}
 	s.setSpoolErr(spoolErr)
 
@@ -560,6 +578,9 @@ type Health struct {
 	// SpoolError is set when the last retry pass could not rewrite or delete
 	// a spool file (the queue's bookkeeping is off; see the logs).
 	SpoolError string `json:"spool_error,omitempty"`
+	// LedgerError is set for 24 h after a send or an inbox action could not be
+	// written to the ledger. Mail is not affected.
+	LedgerError string `json:"ledger_error,omitempty"`
 }
 
 // Health is the deep check behind GET /health and the email_health tool.
@@ -589,7 +610,8 @@ func (s *Service) Health(ctx context.Context) Health {
 	s.mu.Lock()
 	h.SpoolError = s.spoolErr
 	s.mu.Unlock()
-	if h.SpoolError != "" {
+	h.LedgerError = s.opt.Ledger.Trouble()
+	if h.SpoolError != "" || h.LedgerError != "" {
 		h.Status = "degraded"
 	}
 	return h

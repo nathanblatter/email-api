@@ -119,12 +119,12 @@ func (h *handlers) registerInbox(server *mcpsdk.Server) {
 	addTool(server, &mcpsdk.Tool{Name: "mark_email_read", Description: "Mark a received email read (or unread)."},
 		func(ctx context.Context, in markReadIn) (okOut, error) {
 			read := in.Read == nil || *in.Read
-			return okOut{OK: true}, h.in.Store.MarkRead(ctx, in.ID, read)
+			return okOut{OK: true}, h.in.MarkRead(ctx, in.ID, read)
 		})
 
 	addTool(server, &mcpsdk.Tool{Name: "delete_email", Description: "Delete a received email and its stored attachments. Irreversible."},
 		func(ctx context.Context, in idIn) (okOut, error) {
-			return okOut{OK: true}, h.in.Store.Delete(ctx, in.ID)
+			return okOut{OK: true}, h.in.Delete(ctx, in.ID)
 		})
 }
 

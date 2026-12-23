@@ -14,7 +14,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"time"
 
@@ -198,24 +197,4 @@ func (s *Store) Release(ctx context.Context, c Claim) error {
 func (s *Store) Purge(ctx context.Context) (int64, error) {
 	t, err := s.pool.Exec(ctx, `DELETE FROM send_keys WHERE created_at <= now() - make_interval(secs => $1)`, TTL.Seconds())
 	return t.RowsAffected(), err
-}
-
-// RunPurge purges now and then every interval until ctx ends.
-func (s *Store) RunPurge(ctx context.Context, interval time.Duration, log *slog.Logger) {
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	for {
-		pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		if n, err := s.Purge(pctx); err != nil && ctx.Err() == nil {
-			log.Error("idempotency key cleanup failed", "err", err)
-		} else if n > 0 {
-			log.Info("expired idempotency keys removed", "count", n)
-		}
-		cancel()
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-	}
 }

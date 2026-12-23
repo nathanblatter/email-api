@@ -52,9 +52,11 @@ type keyedSend func(ctx context.Context, id string, record func(Result)) (Result
 
 // once runs send at most once per actor and key, and answers repeats from the
 // recorded result. rcpts is the envelope of the repeat, which has the same
-// content as the first request; recipients are not stored.
-func (s *Service) once(ctx context.Context, key, fingerprint string, rcpts func() []string, send keyedSend) (Result, error) {
+// content as the first request; recipients are not stored. refused is told when
+// the message is turned down here, before send is called.
+func (s *Service) once(ctx context.Context, key, fingerprint string, rcpts func() []string, refused func(error), send keyedSend) (Result, error) {
 	reject := func(err error) (Result, error) {
+		refused(err)
 		return Result{Status: "rejected", Error: err.Error()}, err
 	}
 	key, err := idempotency.CheckKey(key)
@@ -113,6 +115,9 @@ func (s *Service) once(ctx context.Context, key, fingerprint string, rcpts func(
 		s.storeCall("release", tries, func(ctx context.Context) error { return s.opt.Keys.Release(ctx, c) })
 	} else if !recorded && flag == "" {
 		flag = KeyUnavailable
+	}
+	if flag == KeyResent {
+		s.opt.Ledger.MarkResent(c.MessageID, c.Actor)
 	}
 	res.Idempotency = flag
 	return res, err
