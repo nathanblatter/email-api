@@ -81,12 +81,17 @@ func (s *fakeSender) calls() int {
 // after a short settle is how we stop.
 func runOnce(t *testing.T, q *fakeQueue, s Sender) {
 	t.Helper()
+	runOnceWithin(t, q, s, 2*time.Second)
+}
+
+func runOnceWithin(t *testing.T, q *fakeQueue, s Sender, limit time.Duration) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Bridge{Queue: q, Sender: s, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), ErrBackoff: time.Millisecond}
 	done := make(chan error, 1)
 	go func() { done <- b.Run(ctx) }()
 	// Wait until the queue has been polled at least twice (drained, then blocking).
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(limit)
 	for time.Now().Before(deadline) {
 		q.mu.Lock()
 		n := q.received

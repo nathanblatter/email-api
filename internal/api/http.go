@@ -97,6 +97,8 @@ func (s *Server) parseMessage(r *http.Request) (*mail.Message, error) {
 			Subject: first(f.Value["subject"]),
 			Text:    first(f.Value["text"]),
 			HTML:    first(f.Value["html"]),
+
+			IdempotencyKey: first(f.Value["idempotency_key"]),
 		}
 		asLink := map[string]bool{}
 		for _, v := range f.Value["as_link"] {
@@ -151,14 +153,43 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	if m.IdempotencyKey, err = idempotencyKey(r, m.IdempotencyKey); err != nil {
+		s.fail(w, err)
+		return
+	}
 	res, err := s.svc.Send(r.Context(), m)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
+	writeResult(w, res)
+}
+
+const idempotencyHeader = "Idempotency-Key"
+
+// idempotencyKey takes the key from the header or the body field.
+func idempotencyKey(r *http.Request, field string) (string, error) {
+	h := strings.TrimSpace(r.Header.Get(idempotencyHeader))
+	if field = strings.TrimSpace(field); h == "" {
+		return field, nil
+	}
+	if field != "" && field != h {
+		return "", &mail.ValidationError{Msg: "the Idempotency-Key header and idempotency_key differ; send one of them"}
+	}
+	return h, nil
+}
+
+// writeResult maps one accepted or undecided result to its status code. An
+// undecided one is a 503: a 2xx would tell the caller to stop asking while
+// the first attempt can still fail.
+func writeResult(w http.ResponseWriter, res service.Result) {
 	code := http.StatusOK
-	if res.Status == "queued" {
+	switch res.Status {
+	case "queued":
 		code = http.StatusAccepted
+	case service.StatusInProgress:
+		w.Header().Set("Retry-After", "15")
+		code = http.StatusServiceUnavailable
 	}
 	writeJSON(w, code, res)
 }
@@ -168,11 +199,13 @@ type batchRequest struct {
 }
 
 type batchResponse struct {
-	Status   string           `json:"status"` // sent | partial | queued | rejected
-	Sent     int              `json:"sent"`
-	Queued   int              `json:"queued"`
-	Rejected int              `json:"rejected"`
-	Results  []service.Result `json:"results"`
+	Status   string `json:"status"` // sent | partial | queued | rejected | in_progress
+	Sent     int    `json:"sent"`
+	Queued   int    `json:"queued"`
+	Rejected int    `json:"rejected"`
+	// InProgress counts repeats whose first request has no result yet.
+	InProgress int              `json:"in_progress,omitempty"`
+	Results    []service.Result `json:"results"`
 }
 
 func (s *Server) sendBatch(w http.ResponseWriter, r *http.Request) {
@@ -182,6 +215,12 @@ func (s *Server) sendBatch(w http.ResponseWriter, r *http.Request) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		s.fail(w, &mail.ValidationError{Msg: "invalid JSON body: " + err.Error()})
+		return
+	}
+	if r.Header.Get(idempotencyHeader) != "" {
+		// One key cannot name several messages, and ignoring it would leave the
+		// caller believing a repeat is safe.
+		s.fail(w, &mail.ValidationError{Msg: "a batch takes no Idempotency-Key header; set idempotency_key on each message"})
 		return
 	}
 	if len(req.Messages) == 0 {
@@ -200,6 +239,8 @@ func Summarize(results []service.Result) batchResponse {
 			b.Sent++
 		case "queued":
 			b.Queued++
+		case service.StatusInProgress:
+			b.InProgress++
 		default:
 			b.Rejected++
 		}
@@ -209,7 +250,9 @@ func Summarize(results []service.Result) batchResponse {
 		b.Status = "rejected"
 	case b.Sent == len(results):
 		b.Status = "sent"
-	case b.Rejected == 0 && b.Sent == 0:
+	case b.InProgress == len(results):
+		b.Status = service.StatusInProgress
+	case b.Queued == len(results):
 		b.Status = "queued"
 	default:
 		b.Status = "partial"

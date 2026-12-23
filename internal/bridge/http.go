@@ -21,7 +21,7 @@ type HTTPSender struct {
 // sendReply is the part of email-api's /send response the bridge reads.
 type sendReply struct {
 	ID     string `json:"id"`
-	Status string `json:"status"` // sent | queued | rejected | failed
+	Status string `json:"status"` // sent | queued | rejected | in_progress | failed
 	Error  string `json:"error"`
 }
 
@@ -33,7 +33,8 @@ type sendReply struct {
 //	401/403                      → Retry   (key problem: fixable server-side,
 //	                                        dropping mail would hide it)
 //	other 4xx                    → Rejected
-//	5xx / transport error        → Retry
+//	5xx / transport error        → Retry   (503 in_progress: an earlier delivery
+//	                                        of this message has no result yet)
 func (h *HTTPSender) Send(ctx context.Context, req Request) (Outcome, string, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -47,6 +48,9 @@ func (h *HTTPSender) Send(ctx context.Context, req Request) (Outcome, string, er
 	hr.Header.Set("Content-Type", "application/json")
 	hr.Header.Set("X-API-Key", h.APIKey)
 	hr.Header.Set("User-Agent", "email-api-sqs-bridge")
+	if req.Key != "" {
+		hr.Header.Set("Idempotency-Key", req.Key)
+	}
 
 	client := h.Client
 	if client == nil {

@@ -79,6 +79,34 @@ Responses:
 | 202  | `{"status":"queued","reason":"relay_down"\|"daily_budget","fallback":"imessage"\|"none",…}` | spooled; retried automatically |
 | 400  | `{"status":"rejected","error":…}` | bad input |
 | 401  | `{"error":"unauthorized"}` | |
+| 503  | `{"status":"in_progress",…}` + `Retry-After` | only with an idempotency key: the first request has no result yet, repeat with the same key |
+
+### Retrying safely: idempotency keys
+
+**Always send a key, and reuse it when you retry.** Make up one unique name per email (a UUID, or
+something like `invoice-1042-reminder-1`) and pass it as the `Idempotency-Key` header or the
+`idempotency_key` body/form field on `POST /send` and `/send/raw`, as `idempotency_key` on each message of
+`/send/batch` (a batch takes no header), or as `idempotency_key` in the MCP tools. After a timeout, a dropped
+connection or an unclear answer, repeat the same request with the same key: you get the first result and
+no second email goes out. Without a key every request sends, as before.
+
+```bash
+curl -H "X-API-Key: $KEY" -H "Idempotency-Key: q3-report-2026-10-01" http://100.79.61.79:4500/send \
+  -F to="a@example.com" -F subject="Q3 report" -F text="See attached." -F file=@report.pdf
+```
+
+Keys belong to the API key's actor, are 1 to 255 printable ASCII characters, and are remembered for 24 hours
+from first use. The database table (`send_keys`) holds hashes of the key and the message, the message id and the status:
+no body, subject or recipient. A keyed send runs to its end even if the caller hangs up.
+
+| A repeat with the same key when… | Answer |
+|---|---|
+| the first was sent or queued | the first result (same `id` and `status`, `idempotency: "replayed"`), nothing sent. `links` and a queued result's `error` are not kept, so they are left out |
+| the first is still being sent | waits up to 25 s for its result, then 503 `in_progress`; repeat again |
+| the first was cut off (crash, deploy) and nobody knows whether the relay took it | 503 `in_progress` until 3 minutes after the first began, then sent again under the same Message-ID with `idempotency: "resent"`: a duplicate is possible, losing the mail is not. If the first had already been spooled: `queued`, not sent again |
+| the first was rejected (400) or failed (500) | treated as new, so a corrected message goes out |
+| the message is different | 400, nothing sent; the error names the earlier message's id and status |
+| Postgres is unavailable | sent without protection, `idempotency: "unavailable"` |
 
 ### POST /send (multipart, for files from curl)
 
@@ -95,11 +123,12 @@ Add `-F as_link=report.pdf` (or `-F as_link=all`) to force download links.
 ### POST /send/batch
 
 ```json
-{"messages": [ {…same shape as /send…}, {…} ]}
+{"messages": [ {…same shape as /send, each with its own "idempotency_key"…}, {…} ]}
 ```
 
 Returns `{"status":"sent"|"partial"|"queued"|"rejected","sent":n,"queued":n,"rejected":n,"results":[…]}`.
-One invalid message does not stop the rest.
+One invalid message does not stop the rest. To retry a batch that timed out, send it again with the same keys:
+only the messages that did not go out are sent. Repeats that are still undecided are counted in `in_progress`.
 
 ### MCP
 
@@ -108,6 +137,9 @@ Register in `~/.claude.json`:
 ```json
 "email": {"type": "http", "url": "http://100.79.61.79:4500/mcp", "headers": {"X-API-Key": "…"}}
 ```
+
+Agents: pass `idempotency_key` on every `send_email` and on every message of `send_batch_email`, and reuse the
+same key with the same content when you call again (see "Retrying safely").
 
 ## Inbox (receiving)
 
@@ -154,6 +186,7 @@ sending server retries later, so nothing is lost. The Worker is deployed by CI f
 | iMessage API down | outage is only logged; `/health` reports `imessage: down` |
 | Message older than `EMAIL_SPOOL_MAX_AGE` | moved to `/data/spool/dead/`, phone paged |
 | Two retry passes at once (two `api` containers during a deploy, or a manual retry) | each queued file is claimed by rename (`<file>.json.claim.<time>`) before it is sent, so only one pass sends it; a claim left by a crashed process goes back in the queue after 15 min |
+| Caller retries after a timeout, dropped connection or restart | with an idempotency key: one email, see "Retrying safely"; without one: a second email |
 | Spool file cannot be deleted or rewritten | logged as an error, `/health` reports `spool_error` and `degraded`; a message that was sent but not deleted is held back for the life of the process and the phone is paged |
 | MinIO unreachable at start | mail still sends; oversized attachments are rejected with a clear error until restart |
 | Postgres/MinIO unreachable at start (inbox configured) | process exits so the restart policy retries; meanwhile the Worker tempfails senders, who retry |

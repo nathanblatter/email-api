@@ -68,8 +68,8 @@ func (s *SMTPSender) Send(ctx context.Context, from string, rcpts []string, raw 
 	}
 	if err := w.Close(); err != nil {
 		// Includes a lost or timed-out reply to the end of data: whether the
-		// relay took the message is then unknown, and it stays an error
-		// (duplicate-safe retries are email-api-45).
+		// relay took the message is then unknown, and it stays an error: the
+		// spool sends it again under the same Message-ID.
 		return fmt.Errorf("smtp end of data: %w", err)
 	}
 	// The relay answered 2xx to the end of data: it owns the message now.

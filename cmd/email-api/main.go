@@ -21,6 +21,7 @@ import (
 	"github.com/nathanblatter/email-api/internal/connector"
 	"github.com/nathanblatter/email-api/internal/fallback"
 	"github.com/nathanblatter/email-api/internal/files"
+	"github.com/nathanblatter/email-api/internal/idempotency"
 	"github.com/nathanblatter/email-api/internal/imapd"
 	"github.com/nathanblatter/email-api/internal/inbox"
 	"github.com/nathanblatter/email-api/internal/mail"
@@ -119,22 +120,13 @@ func main() {
 		log.Warn("download links not configured (MINIO_* / EMAIL_FILES_PUBLIC_URL); attachments over the limit will be rejected")
 	}
 
-	svc := service.New(sender, pager, sp, q, store, log, service.Options{
-		Policy:       mail.Policy{DefaultFrom: cfg.DefaultFrom, AllowedDomains: cfg.AllowedFromDomains, MaxBytes: cfg.MaxMessageBytes},
-		MaxLinkBytes: cfg.MaxUploadBytes,
-		SpoolMaxAge:  cfg.SpoolMaxAge,
-		PageInterval: cfg.PageInterval,
-		// The budget exists for the Brevo relay; SES-routed domains have their own limits.
-		UnmeteredDomains: cfg.SESDomains,
-	})
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	go svc.RunRetries(ctx, cfg.RetryInterval)
 
 	var in *inbox.Service
 	var pg *inbox.PG
 	var keys auth.Keys = auth.NewStatic(cfg.APIKey)
+	var sendKeys *idempotency.Store // nil without a database: keys are then not honoured
 	if cfg.InboxEnabled() {
 		initCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		var err error
@@ -156,10 +148,29 @@ func main() {
 			os.Exit(1)
 		}
 		keys = pk
+		ictx, icancel := context.WithTimeout(context.Background(), 10*time.Second)
+		sendKeys, err = idempotency.Open(ictx, pg.Pool())
+		icancel()
+		if err != nil {
+			log.Error("idempotency keys", "err", err)
+			os.Exit(1)
+		}
+		go sendKeys.RunPurge(ctx, time.Hour, log)
 		in = &inbox.Service{Store: pg, Secret: cfg.InboundSecret, Pager: pager, Notify: cfg.InboxNotify, Log: log}
 	} else {
 		log.Warn("inbox not configured (EMAIL_INBOUND_SECRET / DATABASE_URL / MINIO_*); receiving disabled")
 	}
+
+	svc := service.New(sender, pager, sp, q, store, log, service.Options{
+		Policy:       mail.Policy{DefaultFrom: cfg.DefaultFrom, AllowedDomains: cfg.AllowedFromDomains, MaxBytes: cfg.MaxMessageBytes},
+		MaxLinkBytes: cfg.MaxUploadBytes,
+		SpoolMaxAge:  cfg.SpoolMaxAge,
+		PageInterval: cfg.PageInterval,
+		// The budget exists for the Brevo relay; SES-routed domains have their own limits.
+		UnmeteredDomains: cfg.SESDomains,
+		Keys:             sendKeys,
+	})
+	go svc.RunRetries(ctx, cfg.RetryInterval)
 
 	mcpHandler := mcpserver.NewHandler(svc, in, Version)
 	var handler http.Handler = api.New(svc, keys, cfg.MaxUploadBytes, log, mcpHandler, in)
