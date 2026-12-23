@@ -5,9 +5,9 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -123,6 +123,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	context.AfterFunc(ctx, stop) // a second signal ends the process at once
 
 	var in *inbox.Service
 	var pg *inbox.PG
@@ -181,9 +182,13 @@ func main() {
 		Keys:             sendKeys,
 		Ledger:           led,
 	})
-	go svc.RunRetries(ctx, cfg.RetryInterval)
+	retries := make(chan struct{})
+	go func() {
+		defer close(retries)
+		svc.RunRetries(ctx, cfg.RetryInterval)
+	}()
 
-	mcpHandler := mcpserver.NewHandler(svc, in, Version)
+	mcpHandler := endStreams(ctx, mcpserver.NewHandler(svc, in, Version))
 	var handler http.Handler = api.New(svc, keys, cfg.MaxUploadBytes, log, mcpHandler, in)
 
 	// Public connector (phone / claude.ai): Squawk-verified bearer-only /mcp
@@ -207,26 +212,23 @@ func main() {
 	srv := &http.Server{Addr: cfg.Addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	pub := &http.Server{Addr: cfg.FilesAddr, Handler: api.Files(store, in, log), ReadHeaderTimeout: 10 * time.Second}
 
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdown)
-		_ = pub.Shutdown(shutdown)
-	}()
-	go func() {
-		if err := pub.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error("files server", "err", err)
-			os.Exit(1)
-		}
-	}()
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		log.Error("server", "err", err)
+		os.Exit(1)
+	}
+	pubLn, err := net.Listen("tcp", cfg.FilesAddr)
+	if err != nil {
+		log.Error("files server", "err", err)
+		os.Exit(1)
+	}
 
 	log.Info("email-api listening", "addr", cfg.Addr, "version", Version, "relay", cfg.SMTPAddr(),
 		"default_from", cfg.DefaultFrom, "allowed_domains", cfg.AllowedFromDomains,
 		"daily_budget", cfg.DailyBudget, "quota", q.Backend(), "spool", cfg.SpoolDir, "imessage_fallback", pager != nil,
 		"files", store.Configured(), "files_addr", cfg.FilesAddr, "files_url", cfg.FilesPublicURL, "inbox", in != nil)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Error("server", "err", err)
+	if err := serve(ctx, log, drainLimit, retries, endpoint{"api", srv, ln}, endpoint{"files", pub, pubLn}); err != nil {
+		log.Error("stopped", "err", err)
 		os.Exit(1)
 	}
 }

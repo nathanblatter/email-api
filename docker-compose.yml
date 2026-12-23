@@ -27,6 +27,10 @@ services:
     build: .
     image: email-api:latest
     restart: unless-stopped
+    # On stop the process finishes the sends it has begun, for up to 110 s
+    # (drainLimit in cmd/email-api/serve.go). Keep this above that: Docker
+    # kills the process here, and its default is 10 s.
+    stop_grace_period: 120s
     environment:
       EMAIL_API_KEY: ${EMAIL_API_KEY}
       # The house postfix relay (docker-services) → Brevo. Same hop personal-site uses.

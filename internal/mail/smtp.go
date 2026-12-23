@@ -9,6 +9,14 @@ import (
 	"time"
 )
 
+const (
+	// DialTimeout bounds connecting to the relay, SendTimeout the SMTP session
+	// after that. Shutdown waits longer than both together (drainLimit in
+	// cmd/email-api).
+	DialTimeout = 10 * time.Second
+	SendTimeout = 60 * time.Second
+)
+
 // Sender delivers a raw message to an envelope. The production implementation
 // talks plain SMTP to the local postfix relay; tests substitute fakes.
 type Sender interface {
@@ -29,13 +37,13 @@ type SMTPSender struct {
 
 func (s *SMTPSender) timeout() time.Duration {
 	if s.Timeout <= 0 {
-		return 60 * time.Second
+		return SendTimeout
 	}
 	return s.Timeout
 }
 
 func (s *SMTPSender) Send(ctx context.Context, from string, rcpts []string, raw []byte) error {
-	d := net.Dialer{Timeout: 10 * time.Second}
+	d := net.Dialer{Timeout: DialTimeout}
 	conn, err := d.DialContext(ctx, "tcp", s.Addr)
 	if err != nil {
 		return fmt.Errorf("smtp dial %s: %w", s.Addr, err)

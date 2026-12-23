@@ -152,6 +152,11 @@ removed after every deploy.
   has the message. The table never holds bodies, subjects, recipients or raw keys, only hashes. Three times
   must stay in order: `keyedTimeout` (90 s) + the SMTP sender's 60 s < `idempotency.Lease` (3 min) < the
   5 minutes in which SQS uses up 5 deliveries. The mail gateway sends no key yet.
+- Shutdown (email-api-50; `cmd/email-api/serve.go`): the api process finishes what it has begun before it
+  exits. Three times must stay in order: `mail.DialTimeout` + `mail.SendTimeout` (70 s, plus about 35 s of
+  paging and bookkeeping) < `drainLimit` (110 s) < `stop_grace_period` in `docker-compose.yml` (120 s);
+  `serve_test.go` checks it. Idle MCP event streams are ended at once (`endStreams`): any new long-lived
+  response needs the same, or every deploy waits out the limit.
 - Ledger (email-api-48; what it holds and how to query it in README "Who sent what"): the privacy policy is
   `internal/ledger/policy.go` and nothing else decides it. Do not log free text into a row: relay and validation
   errors quote recipients and file names, so `last_error` is built from a fixed list (add new phrases there).
