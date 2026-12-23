@@ -10,7 +10,7 @@ marketing features and tracking are out of scope.
 - Layout: `cmd/email-api` (wiring) · `internal/mail` (validation + MIME + SMTP) ·
   `internal/service` (delivery policy: send → spool → page → retry) · `internal/spool`
   (one JSON file per queued message) · `internal/quota` (daily budget in Redis, memory fallback) ·
-  `internal/idempotency` (send keys in Postgres) · `internal/fallback` (iMessage pager) · `internal/api` (HTTP) · `internal/mcpserver` (MCP tools) ·
+  `internal/idempotency` (send keys in Postgres) · `internal/ledger` (who sent what, in Postgres) · `internal/fallback` (iMessage pager) · `internal/api` (HTTP) · `internal/mcpserver` (MCP tools) ·
   `internal/bridge` (SQS outbox consumer + SES inbound consumer). Compose services: `app` (Caddy edge) ·
   `api` · `bridge` · `inbound` · `tunnel`.
 - Relay: `postfix` service in `~/docker-services` (→ Brevo). Reached over the external
@@ -56,7 +56,7 @@ marketing features and tracking are out of scope.
 ## Keys
 Named API keys live hashed in the inbox db (`api_keys`); `EMAIL_API_KEY` stays valid as actor `env`.
 Mint per consumer with `docker compose exec api email-api keygen <name>` in `~/deploy/email-api`;
-`email-api keys` lists, `email-api revoke <name>` kills the key. Every send logs `actor=`.
+`email-api keys` lists, `email-api revoke <name>` kills the key. Every send logs `actor=` and writes a ledger row.
 
 ## Phone connector (Squawk)
 `https://email.nathanblatter.com/mcp` is an RFC 9728 protected resource whose authorization
@@ -140,7 +140,7 @@ removed after every deploy.
   personal-site's own contact-form sends, which do NOT go through this service (yet).
 - `/health` returns 200 even when degraded; read `status`. It is the deep check: its relay / SES /
   iMessage API / Redis checks are cached for 30 s (`service.Options.HealthTTL`) and shared by
-  concurrent callers, while `queued`, `sent_today` and `spool_error` are live. A send that contradicts
+  concurrent callers, while `queued`, `sent_today`, `spool_error` and `ledger_error` are live. A send that contradicts
   the cached relay state drops the cache, so an outage mail has hit shows on the next read; one that
   nothing has sent into shows within 30 s. The container healthcheck uses `GET /healthz` instead
   (liveness only, no outside call): never point a frequent probe at `/health`.
@@ -152,6 +152,11 @@ removed after every deploy.
   has the message. The table never holds bodies, subjects, recipients or raw keys, only hashes. Three times
   must stay in order: `keyedTimeout` (90 s) + the SMTP sender's 60 s < `idempotency.Lease` (3 min) < the
   5 minutes in which SQS uses up 5 deliveries. The mail gateway sends no key yet.
+- Ledger (email-api-48; what it holds and how to query it in README "Who sent what"): the privacy policy is
+  `internal/ledger/policy.go` and nothing else decides it. Do not log free text into a row: relay and validation
+  errors quote recipients and file names, so `last_error` is built from a fixed list (add new phrases there).
+  Write the row after the relay, the spool and the idempotency key are settled. `ledger_error` makes `/health`
+  `degraded`, which is display only: the healthcheck and the deploy gate read `/healthz`.
 - Spool files are safe to delete by hand; `dead/` holds gave-up messages for forensics.
 - A spool file named `*.json.claim.<unix nanos>` is being sent right now by one of the api
   processes (claimed by rename so two retry passes cannot both send it). Leave live ones alone;

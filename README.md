@@ -141,6 +141,59 @@ Register in `~/.claude.json`:
 Agents: pass `idempotency_key` on every `send_email` and on every message of `send_batch_email`, and reuse the
 same key with the same content when you call again (see "Retrying safely").
 
+## Who sent what: the ledger
+
+Container logs are deleted by every deploy; two tables in the inbox database are not. `outbound_ledger` has one
+row per message: `id`, `actor` (the API key's name), `from_addr`, `recipients`, `subject`, `subject_len`, `status`,
+`reason`, `attempts`, `last_error`, `resent`, `created_at`, `updated_at`. The status is `sent` (the relay took it),
+`queued` (in the spool), `rejected` (refused, nothing sent) or `dead` (given up on), and follows a queued
+message until it is delivered or given up on. `inbox_actions` has who deleted a received message or marked it
+read or unread over HTTP or MCP, and when.
+
+What is stored about people is decided in one file, `internal/ledger/policy.go`:
+
+- Never bodies, attachments or attachment names.
+- Recipients and subject are readable only if every recipient (to, cc, bcc) is at nathanblatter.com. Otherwise every
+  recipient is `<hash>@<domain>` and the subject is `NULL` with its length in `subject_len`. Something that is not
+  an address is `<hash>@unparsed`.
+- `last_error` keeps only known phrases and reply codes (`smtp rcpt: 550 5.1.1`), because relays quote recipients
+  in their answers. The full text of a relay error is in the container log (first failure) and in the message's
+  spool file while it is queued or in `dead/`.
+- Rows are deleted after 90 days.
+
+The hash is the first 16 hex digits of the SHA-256 of the trimmed, lower-case address:
+`printf %s 'someone@example.com' | shasum -a 256 | cut -c1-16`. It has no salt, so that anyone who knows an address can
+look it up; it does not protect an address that can be guessed.
+
+"Which key sent mail to X in the last week, and did it go out?" (any read-only role on the inbox database):
+
+```sql
+WITH q AS (SELECT lower('someone@example.com') AS a)
+SELECT created_at, actor, id, status, reason, attempts, last_error, resent, subject, subject_len
+FROM outbound_ledger, q
+WHERE created_at > now() - interval '7 days'
+  AND recipients && ARRAY[a, left(encode(sha256(convert_to(a, 'UTF8')), 'hex'), 16) || '@' || split_part(a, '@', 2)]
+ORDER BY created_at;
+
+SELECT at, actor, action, message_id FROM inbox_actions WHERE at > now() - interval '7 days' ORDER BY at;
+```
+
+How to read it:
+
+- A repeat answered from its idempotency key adds no row. `resent` marks a message sent again after a cut-off
+  attempt: there may be two copies.
+- `rejected` rows are messages the service refused (bad address, wrong From domain, reused key …), one per request. A
+  request with unreadable JSON or a wrong API key names no message and leaves no row.
+- `actor = unknown`: the message was spooled before the ledger existed.
+- A message still `queued` after 48 hours is one whose spool file was removed by hand, or delivered by an api version
+  from before the ledger.
+- An unkeyed send cut off by a crash leaves no row, although the relay may have taken it.
+- Apple Mail's sends are recorded under the gateway's key, not per device; deletes and read marks made in Apple Mail
+  are not recorded.
+
+Recording never fails a send, and a database that hangs holds one up for a second at most. A row that could not
+be written is logged as an error and shows for 24 hours as `ledger_error` on `/health`, with status `degraded`.
+
 ## Inbox (receiving)
 
 Cloudflare Email Routing catches every address on nathanblatter.com and runs the Email Worker in
@@ -187,6 +240,7 @@ sending server retries later, so nothing is lost. The Worker is deployed by CI f
 | Message older than `EMAIL_SPOOL_MAX_AGE` | moved to `/data/spool/dead/`, phone paged |
 | Two retry passes at once (two `api` containers during a deploy, or a manual retry) | each queued file is claimed by rename (`<file>.json.claim.<time>`) before it is sent, so only one pass sends it; a claim left by a crashed process goes back in the queue after 15 min |
 | Caller retries after a timeout, dropped connection or restart | with an idempotency key: one email, see "Retrying safely"; without one: a second email |
+| Ledger row cannot be written | mail is unaffected; logged as an error, `/health` reports `ledger_error` and `degraded` for 24 h |
 | Spool file cannot be deleted or rewritten | logged as an error, `/health` reports `spool_error` and `degraded`; a message that was sent but not deleted is held back for the life of the process and the phone is paged |
 | MinIO unreachable at start | mail still sends; oversized attachments are rejected with a clear error until restart |
 | Postgres/MinIO unreachable at start (inbox configured) | process exits so the restart policy retries; meanwhile the Worker tempfails senders, who retry |

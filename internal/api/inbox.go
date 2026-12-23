@@ -133,7 +133,7 @@ func (s *Server) mountInbox(mux *http.ServeMux, svc *inbox.Service) {
 		if !inScope(w, r) {
 			return
 		}
-		if err := svc.Store.MarkRead(r.Context(), r.PathValue("id"), r.URL.Query().Get("read") != "false"); err != nil {
+		if err := svc.MarkRead(r.Context(), r.PathValue("id"), r.URL.Query().Get("read") != "false"); err != nil {
 			s.inboxErr(w, err)
 			return
 		}
@@ -143,7 +143,7 @@ func (s *Server) mountInbox(mux *http.ServeMux, svc *inbox.Service) {
 		if !inScope(w, r) {
 			return
 		}
-		if err := svc.Store.Delete(r.Context(), r.PathValue("id")); err != nil {
+		if err := svc.Delete(r.Context(), r.PathValue("id")); err != nil {
 			s.inboxErr(w, err)
 			return
 		}

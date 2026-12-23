@@ -24,6 +24,7 @@ import (
 	"github.com/nathanblatter/email-api/internal/idempotency"
 	"github.com/nathanblatter/email-api/internal/imapd"
 	"github.com/nathanblatter/email-api/internal/inbox"
+	"github.com/nathanblatter/email-api/internal/ledger"
 	"github.com/nathanblatter/email-api/internal/mail"
 	"github.com/nathanblatter/email-api/internal/mcpserver"
 	"github.com/nathanblatter/email-api/internal/quota"
@@ -127,6 +128,7 @@ func main() {
 	var pg *inbox.PG
 	var keys auth.Keys = auth.NewStatic(cfg.APIKey)
 	var sendKeys *idempotency.Store // nil without a database: keys are then not honoured
+	var led *ledger.Ledger          // likewise: nothing is recorded
 	if cfg.InboxEnabled() {
 		initCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		var err error
@@ -155,8 +157,16 @@ func main() {
 			log.Error("idempotency keys", "err", err)
 			os.Exit(1)
 		}
-		go sendKeys.RunPurge(ctx, time.Hour, log)
-		in = &inbox.Service{Store: pg, Secret: cfg.InboundSecret, Pager: pager, Notify: cfg.InboxNotify, Log: log}
+		lctx, lcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		led, err = ledger.Open(lctx, pg.Pool(), log)
+		lcancel()
+		if err != nil {
+			log.Error("ledger", "err", err)
+			os.Exit(1)
+		}
+		go purgeLoop(ctx, log, "idempotency keys", sendKeys.Purge)
+		go purgeLoop(ctx, log, "ledger rows", led.Purge)
+		in = &inbox.Service{Store: pg, Secret: cfg.InboundSecret, Pager: pager, Notify: cfg.InboxNotify, Ledger: led, Log: log}
 	} else {
 		log.Warn("inbox not configured (EMAIL_INBOUND_SECRET / DATABASE_URL / MINIO_*); receiving disabled")
 	}
@@ -169,6 +179,7 @@ func main() {
 		// The budget exists for the Brevo relay; SES-routed domains have their own limits.
 		UnmeteredDomains: cfg.SESDomains,
 		Keys:             sendKeys,
+		Ledger:           led,
 	})
 	go svc.RunRetries(ctx, cfg.RetryInterval)
 
@@ -217,5 +228,25 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("server", "err", err)
 		os.Exit(1)
+	}
+}
+
+// purgeLoop deletes expired rows now and then every hour until ctx ends.
+func purgeLoop(ctx context.Context, log *slog.Logger, what string, purge func(context.Context) (int64, error)) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		if n, err := purge(pctx); err != nil && ctx.Err() == nil {
+			log.Error("cleanup failed", "of", what, "err", err)
+		} else if n > 0 {
+			log.Info("expired rows removed", "of", what, "count", n)
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
 	}
 }

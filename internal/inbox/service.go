@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/nathanblatter/email-api/internal/auth"
 	"github.com/nathanblatter/email-api/internal/fallback"
+	"github.com/nathanblatter/email-api/internal/ledger"
 )
 
 // Service accepts inbound mail and exposes the inbox. Thin: parse → store →
@@ -17,6 +19,7 @@ type Service struct {
 	Secret string         // shared with the Email Worker (X-Inbound-Secret)
 	Pager  fallback.Pager // nil = no notifications
 	Notify bool
+	Ledger *ledger.Ledger // nil = deletes and read marks are not recorded
 	Log    *slog.Logger
 }
 
@@ -30,6 +33,28 @@ func (s *Service) log() *slog.Logger {
 // Authorized checks the worker's shared secret in constant time.
 func (s *Service) Authorized(secret string) bool {
 	return s.Secret != "" && subtle.ConstantTimeCompare([]byte(secret), []byte(s.Secret)) == 1
+}
+
+// Delete removes a message on behalf of the actor in ctx and records it.
+func (s *Service) Delete(ctx context.Context, id string) error {
+	if err := s.Store.Delete(ctx, id); err != nil {
+		return err
+	}
+	s.Ledger.InboxAction(auth.ActorFrom(ctx), "delete", id)
+	return nil
+}
+
+// MarkRead sets the read state on behalf of the actor in ctx and records it.
+func (s *Service) MarkRead(ctx context.Context, id string, read bool) error {
+	if err := s.Store.MarkRead(ctx, id, read); err != nil {
+		return err
+	}
+	action := "read"
+	if !read {
+		action = "unread"
+	}
+	s.Ledger.InboxAction(auth.ActorFrom(ctx), action, id)
+	return nil
 }
 
 // Receive stores one raw message. envFrom/envTo come from the SMTP envelope

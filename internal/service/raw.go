@@ -22,7 +22,8 @@ func (s *Service) SendRaw(ctx context.Context, key, from string, rcpts []string,
 		return s.sendRaw(ctx, "", from, rcpts, raw, nil)
 	}
 	envelope := func() []string { return (&mail.Message{To: rcpts}).Recipients() }
-	return s.once(ctx, key, rawFingerprint(from, rcpts, raw), envelope, func(ctx context.Context, id string, record func(Result)) (Result, error) {
+	refused := func(err error) { s.recordRefusedRaw(ctx, from, rcpts, raw, err) }
+	return s.once(ctx, key, rawFingerprint(from, rcpts, raw), envelope, refused, func(ctx context.Context, id string, record func(Result)) (Result, error) {
 		return s.sendRaw(ctx, id, from, rcpts, raw, record)
 	})
 }
@@ -31,6 +32,7 @@ func (s *Service) SendRaw(ctx context.Context, key, from string, rcpts []string,
 func (s *Service) sendRaw(ctx context.Context, id, from string, rcpts []string, raw []byte, record func(Result)) (Result, error) {
 	bad := func(format string, a ...any) (Result, error) {
 		err := &mail.ValidationError{Msg: fmt.Sprintf(format, a...)}
+		s.recordRefusedRaw(ctx, from, rcpts, raw, err)
 		return Result{Status: "rejected", Error: err.Error()}, err
 	}
 	fa, err := stdmail.ParseAddress(from)
@@ -63,16 +65,12 @@ func (s *Service) sendRaw(ctx context.Context, id, from string, rcpts []string, 
 	if err != nil || !strings.EqualFold(hf.Address, fa.Address) {
 		return bad("From header must match the envelope sender %s", fa.Address)
 	}
-	subject := msg.Header.Get("Subject")
-	if dec, err := new(mimeDecoder).DecodeHeader(subject); err == nil {
-		subject = dec
-	}
 	if id == "" {
 		if id, err = rawID(); err != nil {
 			return Result{Status: "rejected", Error: err.Error()}, err
 		}
 	}
-	p := &mail.Prepared{ID: id, From: fa, To: to, Subject: subject, Text: "(composed in a mail client)", Raw: raw, CreatedAt: time.Now()}
+	p := &mail.Prepared{ID: id, From: fa, To: to, Subject: decodeSubject(msg), Text: "(composed in a mail client)", Raw: raw, CreatedAt: time.Now()}
 	return s.deliver(ctx, p, record)
 }
 

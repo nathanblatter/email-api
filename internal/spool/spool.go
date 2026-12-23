@@ -37,6 +37,7 @@ const claimMark = ".json.claim."
 
 type Entry struct {
 	ID        string    `json:"id"`
+	Actor     string    `json:"actor,omitempty"` // who asked for the send; empty in files from before 2026-12-22
 	From      string    `json:"from"`
 	Rcpts     []string  `json:"rcpts"`
 	Subject   string    `json:"subject"`
